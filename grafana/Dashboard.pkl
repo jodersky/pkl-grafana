@@ -1,0 +1,1009 @@
+/// A Pkl template for Grafana dashboards (dashboard JSON model, `schemaVersion` 41 / Grafana 11–12).
+///
+/// Usage:
+///
+/// ```
+/// amends "grafana/Dashboard.pkl"
+///
+/// uid = "my-service"
+/// title = "My Service"
+///
+/// panels {
+///   new TimeSeriesPanel {
+///     title = "Requests"
+///     datasource = new Prometheus { uid = "prom" }
+///     targets { new PrometheusTarget { expr = "sum(rate(http_requests_total[5m]))" } }
+///   }
+/// }
+/// ```
+///
+/// Rendering does a few conveniences that Grafana otherwise requires you to do by hand:
+///
+/// - Panels without an explicit [Element.gridPos] are laid out automatically, left to right and
+///   top to bottom, using their (non-rendered) [Element.width] and [Element.height].
+/// - Panels without an [Element.id] get a unique one.
+/// - Targets without a `refId` get `A`, `B`, `C`, ... (skipping ones already in use in that panel).
+/// - Rows contain their panels in [Row.panels]; for expanded rows these are flattened into the
+///   top-level panel list as Grafana expects.
+@ModuleInfo { minPklVersion = "0.25.0" }
+open module grafana.Dashboard
+
+// ---------------------------------------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------------------------------------
+
+/// Database id. Leave unset when provisioning or importing dashboards.
+id: Int?
+
+/// Unique identifier, used in URLs and for provisioning. At most 40 characters.
+uid: String(matches(Regex(#"[a-zA-Z0-9_.\-]{1,40}"#)))?
+
+title: String
+
+description: String?
+
+tags: Listing<String>(isDistinct) = new {}
+
+/// `"browser"`, `"utc"`, or an IANA time zone name such as `"Europe/Zurich"`.
+timezone: String = "browser"
+
+/// First day of the week, e.g. `"monday"`. Defaults to the browser/user setting.
+weekStart: ("monday" | "saturday" | "sunday")?
+
+editable: Boolean = true
+
+/// How the crosshair/tooltip is shared between panels.
+///
+/// - `0`: not shared
+/// - `1`: shared crosshair
+/// - `2`: shared tooltip
+graphTooltip: Int(isBetween(0, 2)) = 0
+
+/// Auto-refresh interval, e.g. `"30s"`. Unset means no auto-refresh.
+refresh: String?
+
+time: TimeRange = new {}
+
+timepicker: TimePicker = new {}
+
+/// Month the fiscal year starts on, 0 = January.
+fiscalYearStartMonth: Int(isBetween(0, 11)) = 0
+
+liveNow: Boolean?
+
+schemaVersion: Int = 41
+
+version: Int?
+
+links: Listing<DashboardLink> = new {}
+
+annotations: Annotations = new {}
+
+templating: Templating = new {}
+
+/// Panels and rows of this dashboard, in display order.
+panels: Listing<Element> = new {}
+
+class TimeRange {
+  from: String = "now-6h"
+  to: String = "now"
+}
+
+class TimePicker {
+  `hidden`: Boolean?
+  refresh_intervals: Listing<String>?
+  nowDelay: String?
+}
+
+class DashboardLink {
+  title: String
+  type: "link" | "dashboards" = "link"
+  /// Target URL, for `type = "link"`.
+  url: String?
+  /// Dashboards with these tags are linked, for `type = "dashboards"`.
+  tags: Listing<String> = new {}
+  asDropdown: Boolean = false
+  icon: ("external link" | "dashboard" | "question" | "info" | "bolt" | "doc" | "cloud") = "external link"
+  tooltip: String = ""
+  includeVars: Boolean = false
+  keepTime: Boolean = false
+  targetBlank: Boolean = false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data sources
+// ---------------------------------------------------------------------------------------------
+
+/// Reference to a data source. `uid` may be a template variable such as `"${datasource}"`.
+open class DataSourceRef {
+  type: String?
+  uid: String?
+}
+
+class Prometheus extends DataSourceRef { type = "prometheus" }
+
+class Loki extends DataSourceRef { type = "loki" }
+
+class Tempo extends DataSourceRef { type = "tempo" }
+
+class Elasticsearch extends DataSourceRef { type = "elasticsearch" }
+
+class InfluxDB extends DataSourceRef { type = "influxdb" }
+
+class CloudWatch extends DataSourceRef { type = "cloudwatch" }
+
+class Postgres extends DataSourceRef { type = "grafana-postgresql-datasource" }
+
+class MySQL extends DataSourceRef { type = "mysql" }
+
+/// The built-in `-- Grafana --` data source.
+class GrafanaDataSource extends DataSourceRef {
+  type = "grafana"
+  uid = "grafana"
+}
+
+/// The `-- Mixed --` data source; set the data source on each target instead.
+class MixedDataSource extends DataSourceRef {
+  type = "datasource"
+  uid = "-- Mixed --"
+}
+
+/// The `-- Dashboard --` data source, which reuses query results of another panel.
+class DashboardDataSource extends DataSourceRef {
+  type = "datasource"
+  uid = "-- Dashboard --"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Targets (queries)
+// ---------------------------------------------------------------------------------------------
+
+/// A query. Subclass for specific data sources, or use a `Dynamic` object for anything
+/// not modelled here (e.g. `new Dynamic { rawSql = "..." }`).
+open class Target {
+  /// Auto-assigned (`A`, `B`, ...) if unset.
+  refId: String?
+  /// Defaults to the panel's data source in Grafana.
+  datasource: DataSourceRef?
+  hide: Boolean?
+  queryType: String?
+}
+
+class PrometheusTarget extends Target {
+  expr: String
+  legendFormat: String?
+  instant: Boolean?
+  range: Boolean?
+  format: ("time_series" | "table" | "heatmap")?
+  interval: String?
+  intervalFactor: Int?
+  exemplar: Boolean?
+  editorMode: ("code" | "builder")? = "code"
+}
+
+class LokiTarget extends Target {
+  expr: String
+  legendFormat: String?
+  queryType: ("range" | "instant")?
+  maxLines: Int?
+  step: String?
+  editorMode: ("code" | "builder")? = "code"
+}
+
+/// Queries the `-- Grafana --` data source's built-in random walk (handy for examples).
+class RandomWalkTarget extends Target {
+  datasource = new GrafanaDataSource {}
+  queryType = "randomWalk"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panels
+// ---------------------------------------------------------------------------------------------
+
+/// Something that can be placed on the dashboard grid: a [Panel] or a [Row].
+abstract class Element {
+  /// Plugin id of the panel, e.g. `"timeseries"`.
+  type: String
+
+  /// Auto-assigned if unset.
+  id: Int?
+
+  title: String = ""
+
+  /// Position on the 24-column grid. Computed from [width] and [height] if unset.
+  gridPos: GridPos?
+
+  /// Width in grid columns (out of 24), used when [gridPos] is unset. Not rendered.
+  hidden width: Int(isBetween(1, 24)) = 12
+
+  /// Height in grid units (~30px each), used when [gridPos] is unset. Not rendered.
+  hidden height: Int(isPositive) = 8
+}
+
+class GridPos {
+  x: Int(isBetween(0, 23)) = 0
+  y: UInt = 0
+  w: Int(isBetween(1, 24))
+  h: Int(isPositive)
+}
+
+/// A collapsible row. Its panels are given in [panels], whether or not it is collapsed.
+class Row extends Element {
+  type = "row"
+  hidden width = 24
+  hidden height = 1
+  collapsed: Boolean = false
+  /// Repeat this row for each value of this template variable.
+  repeat: String?
+  datasource: DataSourceRef?
+  panels: Listing<Panel> = new {}
+}
+
+/// Base class of all visualization panels.
+abstract class Panel extends Element {
+  description: String?
+  datasource: DataSourceRef?
+  targets: Listing<Target | Dynamic> = new {}
+
+  /// Lower limit for the query interval, e.g. `"1m"`.
+  interval: String?
+  maxDataPoints: Int?
+  cacheTimeout: String?
+  queryCachingTTL: Int?
+  /// Overrides the dashboard time range, e.g. `"1h"`.
+  timeFrom: String?
+  /// Shifts the time range, e.g. `"1d"`.
+  timeShift: String?
+  hideTimeOverride: Boolean?
+
+  transparent: Boolean?
+  /// Repeat this panel for each value of this template variable.
+  repeat: String?
+  repeatDirection: ("h" | "v")?
+  maxPerRow: Int?
+  links: Listing<PanelLink> = new {}
+  transformations: Listing<Transformation> = new {}
+  pluginVersion: String?
+
+  fieldConfig: FieldConfig = new {}
+  options: Dynamic | Typed = new Dynamic {}
+}
+
+/// Any panel type not modelled by a dedicated class (e.g. `"heatmap"`, `"state-timeline"`,
+/// or third-party plugins). Options are untyped.
+class GenericPanel extends Panel {
+  options: Dynamic = new {}
+}
+
+class PanelLink {
+  title: String
+  url: String
+  targetBlank: Boolean?
+}
+
+class Transformation {
+  /// e.g. `"merge"`, `"organize"`, `"reduce"`, `"filterFieldsByName"`, `"calculateField"`.
+  id: String
+  options: Dynamic = new {}
+  disabled: Boolean?
+  filter: MatcherConfig?
+}
+
+// --- time series -----------------------------------------------------------------------------
+
+class TimeSeriesPanel extends Panel {
+  type = "timeseries"
+  options: TimeSeriesOptions = new {}
+  fieldConfig: GraphPanelFieldConfig = new {}
+}
+
+class GraphPanelFieldConfig extends FieldConfig {
+  defaults: GraphFieldDefaults = new {}
+}
+
+class GraphFieldDefaults extends FieldDefaults {
+  custom: GraphFieldConfig = new {}
+}
+
+class TimeSeriesOptions {
+  legend: LegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+  timezone: Listing<String>?
+}
+
+/// Field config for graph-like panels (`timeseries`, `barchart`, `trend`, ...).
+class GraphFieldConfig {
+  drawStyle: ("line" | "bars" | "points")?
+  lineInterpolation: ("linear" | "smooth" | "stepBefore" | "stepAfter")?
+  lineWidth: Int(isBetween(0, 10))?
+  lineStyle: LineStyle?
+  fillOpacity: Int(isBetween(0, 100))?
+  gradientMode: ("none" | "opacity" | "hue" | "scheme")?
+  showPoints: ("auto" | "never" | "always")?
+  pointSize: Int?
+  /// `true`, `false`, or a threshold in milliseconds below which gaps are connected.
+  spanNulls: (Boolean | Number)?
+  insertNulls: (Boolean | Number)?
+  barAlignment: Int(isBetween(-1, 1))?
+  barWidthFactor: Number?
+  stacking: Stacking?
+  axisPlacement: ("auto" | "left" | "right" | "top" | "bottom" | "hidden")?
+  axisLabel: String?
+  axisColorMode: ("text" | "series")?
+  axisBorderShow: Boolean?
+  axisCenteredZero: Boolean?
+  axisSoftMin: Number?
+  axisSoftMax: Number?
+  axisGridShow: Boolean?
+  scaleDistribution: ScaleDistribution?
+  thresholdsStyle: ThresholdsStyle?
+  hideFrom: HideFrom?
+  transform: ("constant" | "negative-Y")?
+}
+
+class LineStyle {
+  fill: ("solid" | "dash" | "dot" | "square") = "solid"
+  dash: Listing<Number>?
+}
+
+class Stacking {
+  mode: ("none" | "normal" | "percent") = "normal"
+  group: String = "A"
+}
+
+class ScaleDistribution {
+  type: ("linear" | "log" | "ordinal" | "symlog") = "linear"
+  log: Int(this == 2 || this == 10)?
+  linearThreshold: Number?
+}
+
+class ThresholdsStyle {
+  mode: ("off" | "line" | "area" | "line+area" | "dashed" | "dashed+area" | "series") = "off"
+}
+
+class HideFrom {
+  legend: Boolean = false
+  tooltip: Boolean = false
+  viz: Boolean = false
+}
+
+// --- stat / gauge / bar gauge ----------------------------------------------------------------
+
+class StatPanel extends Panel {
+  type = "stat"
+  options: StatOptions = new {}
+}
+
+class StatOptions extends SingleStatOptions {
+  textMode: ("auto" | "value" | "value_and_name" | "name" | "none")?
+  colorMode: ("value" | "background" | "background_solid" | "none")?
+  graphMode: ("none" | "area")?
+  justifyMode: ("auto" | "center")?
+  wideLayout: Boolean?
+  showPercentChange: Boolean?
+  percentChangeColorMode: ("standard" | "inverted" | "same_as_value")?
+}
+
+class GaugePanel extends Panel {
+  type = "gauge"
+  options: GaugeOptions = new {}
+}
+
+class GaugeOptions extends SingleStatOptions {
+  showThresholdLabels: Boolean?
+  showThresholdMarkers: Boolean?
+  sizing: ("auto" | "manual")?
+  minVizWidth: Int?
+  minVizHeight: Int?
+}
+
+class BarGaugePanel extends Panel {
+  type = "bargauge"
+  options: BarGaugeOptions = new {}
+}
+
+class BarGaugeOptions extends SingleStatOptions {
+  displayMode: ("basic" | "lcd" | "gradient")?
+  valueMode: ("color" | "text" | "hidden")?
+  namePlacement: ("auto" | "top" | "left" | "hidden")?
+  showUnfilled: Boolean?
+  sizing: ("auto" | "manual")?
+  minVizWidth: Int?
+  minVizHeight: Int?
+  maxVizHeight: Int?
+}
+
+abstract class SingleStatOptions {
+  reduceOptions: ReduceOptions = new {}
+  orientation: ("auto" | "horizontal" | "vertical")?
+  text: TextSize?
+}
+
+class ReduceOptions {
+  /// `true` shows every value instead of reducing each series to one.
+  values: Boolean = false
+  /// Calculations to reduce each series with. Rendered as `["lastNotNull"]` if empty.
+  calcs: Listing<Reducer> = new {}
+  /// Regex or special value selecting which fields to show; `""` means numeric fields.
+  fields: String = ""
+  limit: Int?
+}
+
+class TextSize {
+  titleSize: Int?
+  valueSize: Int?
+}
+
+// --- table -----------------------------------------------------------------------------------
+
+class TablePanel extends Panel {
+  type = "table"
+  options: TableOptions = new {}
+  fieldConfig: TablePanelFieldConfig = new {}
+}
+
+class TablePanelFieldConfig extends FieldConfig {
+  defaults: TableFieldDefaults = new {}
+}
+
+class TableFieldDefaults extends FieldDefaults {
+  custom: TableFieldConfig = new {}
+}
+
+class TableOptions {
+  showHeader: Boolean = true
+  cellHeight: ("sm" | "md" | "lg")?
+  frameIndex: Int?
+  showTypeIcons: Boolean?
+  sortBy: Listing<TableSortBy>?
+  footer: TableFooter?
+}
+
+class TableSortBy {
+  displayName: String
+  desc: Boolean = false
+}
+
+class TableFooter {
+  show: Boolean = true
+  reducer: Listing<Reducer>(!isEmpty)
+  fields: Listing<String>?
+  countRows: Boolean?
+  enablePagination: Boolean?
+}
+
+class TableFieldConfig {
+  align: ("auto" | "left" | "right" | "center")?
+  width: Int?
+  minWidth: Int?
+  `hidden`: Boolean?
+  filterable: Boolean?
+  inspect: Boolean?
+  hideHeader: Boolean?
+  wrapText: Boolean?
+  /// e.g. `new Dynamic { type = "color-background"; mode = "gradient" }`.
+  cellOptions: Dynamic?
+}
+
+// --- text ------------------------------------------------------------------------------------
+
+class TextPanel extends Panel {
+  type = "text"
+  options: TextOptions = new {}
+}
+
+class TextOptions {
+  mode: ("markdown" | "html" | "code") = "markdown"
+  content: String = ""
+  code: CodeOptions?
+}
+
+class CodeOptions {
+  language: String = "plaintext"
+  showLineNumbers: Boolean = false
+  showMiniMap: Boolean = false
+}
+
+// --- pie chart -------------------------------------------------------------------------------
+
+class PieChartPanel extends Panel {
+  type = "piechart"
+  options: PieChartOptions = new {}
+}
+
+class PieChartOptions {
+  reduceOptions: ReduceOptions = new {}
+  pieType: ("pie" | "donut") = "pie"
+  displayLabels: Listing<"name" | "value" | "percent"> = new {}
+  legend: PieChartLegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+}
+
+class PieChartLegendOptions extends LegendOptions {
+  values: Listing<"value" | "percent"> = new {}
+}
+
+// --- logs ------------------------------------------------------------------------------------
+
+class LogsPanel extends Panel {
+  type = "logs"
+  options: LogsOptions = new {}
+}
+
+class LogsOptions {
+  showTime: Boolean?
+  showLabels: Boolean?
+  showCommonLabels: Boolean?
+  wrapLogMessage: Boolean?
+  prettifyLogMessage: Boolean?
+  enableLogDetails: Boolean?
+  enableInfiniteScrolling: Boolean?
+  dedupStrategy: ("none" | "exact" | "numbers" | "signature")?
+  sortOrder: ("Descending" | "Ascending")?
+}
+
+// --- shared options --------------------------------------------------------------------------
+
+open class LegendOptions {
+  showLegend: Boolean = true
+  displayMode: ("list" | "table" | "hidden") = "list"
+  placement: ("bottom" | "right" | "top") = "bottom"
+  calcs: Listing<Reducer> = new {}
+  width: Number?
+  sortBy: String?
+  sortDesc: Boolean?
+  asTable: Boolean?
+  isVisible: Boolean?
+}
+
+class TooltipOptions {
+  mode: ("single" | "multi" | "none") = "single"
+  sort: ("none" | "asc" | "desc") = "none"
+  maxWidth: Int?
+  maxHeight: Int?
+  hideZeros: Boolean?
+}
+
+/// A reducer (calculation) id.
+typealias Reducer =
+  "lastNotNull" | "last" | "firstNotNull" | "first" | "min" | "max" | "mean" | "median" | "sum"
+  | "count" | "range" | "delta" | "step" | "diff" | "diffperc" | "logmin" | "allIsZero"
+  | "allIsNull" | "changeCount" | "distinctCount" | "allValues" | "uniqueValues" | "variance"
+  | "stdDev" | Percentile
+
+/// A percentile reducer, `p1` through `p99`.
+typealias Percentile = String(matches(Regex(#"p[1-9][0-9]?"#)))
+
+// ---------------------------------------------------------------------------------------------
+// Field config
+// ---------------------------------------------------------------------------------------------
+
+open class FieldConfig {
+  defaults: FieldDefaults = new {}
+  overrides: Listing<FieldOverride> = new {}
+}
+
+open class FieldDefaults {
+  /// Unit id, e.g. `"short"`, `"percent"`, `"percentunit"`, `"bytes"`, `"s"`, `"ms"`, `"reqps"`.
+  unit: String?
+  decimals: Int(isBetween(0, 20))?
+  min: Number?
+  max: Number?
+  displayName: String?
+  noValue: String?
+  filterable: Boolean?
+  color: FieldColor = new {}
+  thresholds: Thresholds = new {}
+  mappings: Listing<ValueMapping> = new {}
+  links: Listing<DataLink> = new {}
+  /// Panel-specific field config; typed for panels that have a dedicated class.
+  custom: (Dynamic | Typed)?
+}
+
+class FieldColor {
+  mode: ColorMode = "palette-classic"
+  /// Color name or hex value, used with `mode = "fixed"` or `"shades"`.
+  fixedColor: String?
+  seriesBy: ("min" | "max" | "last")?
+}
+
+typealias ColorMode =
+  "fixed" | "shades" | "thresholds" | "palette-classic" | "palette-classic-by-name"
+  | "continuous-GrYlRd" | "continuous-RdYlGr" | "continuous-BlYlRd" | "continuous-YlRd"
+  | "continuous-BlPu" | "continuous-YlBl" | "continuous-blues" | "continuous-reds"
+  | "continuous-greens" | "continuous-purples" | "continuous-viridis" | "continuous-magma"
+  | "continuous-plasma" | "continuous-inferno" | "continuous-cividis"
+
+/// Thresholds.
+///
+/// Grafana requires a base step without a value (it stands for -Infinity). Unless the first of
+/// [steps] has no value, a base step with [baseColor] is prepended on rendering, so usually only
+/// the actual thresholds need to be listed:
+///
+/// ```
+/// thresholds {
+///   steps {
+///     new { color = "orange"; value = 70 }
+///     new { color = "red"; value = 90 }
+///   }
+/// }
+/// ```
+class Thresholds {
+  mode: ("absolute" | "percentage") = "absolute"
+  /// Color of the base step. Not rendered as such.
+  hidden baseColor: String = "green"
+  steps: Listing<ThresholdStep> = new {}
+}
+
+class ThresholdStep {
+  /// Color name (`"green"`, `"red"`, `"semi-dark-orange"`, ...) or hex/rgba value.
+  color: String
+  value: Number?
+}
+
+class DataLink {
+  title: String
+  url: String
+  targetBlank: Boolean?
+}
+
+/// Overrides field config properties for fields matched by [matcher].
+class FieldOverride {
+  matcher: MatcherConfig
+  properties: Listing<OverrideProperty> = new {}
+}
+
+open class MatcherConfig {
+  /// e.g. `"byName"`, `"byRegexp"`, `"byType"`, `"byFrameRefID"`, `"byValue"`.
+  id: String
+  options: Any
+}
+
+class ByName extends MatcherConfig {
+  id = "byName"
+  options: String
+}
+
+class ByRegexp extends MatcherConfig {
+  id = "byRegexp"
+  options: String
+}
+
+class ByType extends MatcherConfig {
+  id = "byType"
+  options: "number" | "string" | "time" | "boolean" | "other"
+}
+
+class ByQuery extends MatcherConfig {
+  id = "byFrameRefID"
+  options: String
+}
+
+/// A field config property to override, e.g.
+/// `new { id = "custom.axisPlacement"; value = "right" }` or `new { id = "unit"; value = "bytes" }`.
+class OverrideProperty {
+  id: String
+  value: Any
+}
+
+// --- value mappings --------------------------------------------------------------------------
+
+abstract class ValueMapping {
+  type: "value" | "range" | "regex" | "special"
+}
+
+/// Maps exact values, e.g. `options { ["1"] { text = "Up"; color = "green" } }`.
+class ValueMap extends ValueMapping {
+  type = "value"
+  options: Mapping<String, MappingResult> = new {}
+}
+
+class RangeMap extends ValueMapping {
+  type = "range"
+  options: RangeMapOptions
+}
+
+class RangeMapOptions {
+  from: Number?
+  to: Number?
+  result: MappingResult
+}
+
+class RegexMap extends ValueMapping {
+  type = "regex"
+  options: RegexMapOptions
+}
+
+class RegexMapOptions {
+  pattern: String
+  result: MappingResult
+}
+
+class SpecialValueMap extends ValueMapping {
+  type = "special"
+  options: SpecialValueMapOptions
+}
+
+class SpecialValueMapOptions {
+  match: "true" | "false" | "null" | "nan" | "null+nan" | "empty"
+  result: MappingResult
+}
+
+class MappingResult {
+  text: String?
+  color: String?
+  icon: String?
+  index: Int?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Annotations
+// ---------------------------------------------------------------------------------------------
+
+class Annotations {
+  /// Starts out with Grafana's built-in "Annotations & Alerts" query.
+  list: Listing<Annotation> = new { new BuiltInAnnotation {} }
+}
+
+open class Annotation {
+  name: String
+  datasource: DataSourceRef?
+  enable: Boolean = true
+  hide: Boolean = false
+  iconColor: String = "red"
+  builtIn: Int(isBetween(0, 1))?
+  type: String?
+  /// Query for the data source, e.g. `"changes(kube_deployment_status_observed_generation[2m]) > 0"`.
+  expr: String?
+  target: Dynamic?
+  filter: AnnotationPanelFilter?
+}
+
+class BuiltInAnnotation extends Annotation {
+  name = "Annotations & Alerts"
+  builtIn = 1
+  datasource = new GrafanaDataSource { uid = "-- Grafana --" }
+  hide = true
+  iconColor = "rgba(0, 211, 255, 1)"
+  type = "dashboard"
+}
+
+class AnnotationPanelFilter {
+  exclude: Boolean = false
+  ids: Listing<Int> = new {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Template variables
+// ---------------------------------------------------------------------------------------------
+
+class Templating {
+  list: Listing<Variable> = new {}
+}
+
+abstract class Variable {
+  type: "query" | "custom" | "constant" | "interval" | "datasource" | "textbox" | "adhoc"
+  /// Name used to reference the variable, as in `$name` or `${name}`.
+  name: String(matches(Regex(#"[a-zA-Z_][a-zA-Z0-9_]*"#)))
+  label: String?
+  description: String?
+  /// `0`: show label and value; `1`: hide label; `2`: hide variable.
+  hide: Int(isBetween(0, 2)) = 0
+  skipUrlSync: Boolean = false
+  current: VariableOption?
+}
+
+/// Variable whose values are selectable (and possibly multi-selectable) from a list.
+abstract class SelectableVariable extends Variable {
+  multi: Boolean = false
+  includeAll: Boolean = false
+  /// Custom value for the "All" option, e.g. `".*"`.
+  allValue: String?
+  options: Listing<VariableOption> = new {}
+}
+
+class VariableOption {
+  text: String | Listing<String>
+  value: String | Listing<String>
+  selected: Boolean?
+}
+
+/// Values come from a data source query.
+class QueryVariable extends SelectableVariable {
+  type = "query"
+  datasource: DataSourceRef?
+  /// Query string (e.g. `"label_values(up, job)"`), or a data-source-specific query object.
+  query: String | Dynamic | Typed
+  definition: String? = if (query is String) query else null
+  /// `1`: on dashboard load; `2`: on time range change.
+  refresh: Int(isBetween(1, 2)) = 1
+  regex: String = ""
+  /// `0`: disabled; `1`/`2`: alphabetical asc/desc; `3`/`4`: numerical asc/desc;
+  /// `5`/`6`: alphabetical case-insensitive asc/desc; `7`/`8`: natural asc/desc.
+  sort: Int(isBetween(0, 8)) = 0
+}
+
+/// Values from a comma-separated list, e.g. `"prod,staging,dev"` or `"Prod : prod, Dev : dev"`.
+class CustomVariable extends SelectableVariable {
+  type = "custom"
+  query: String
+}
+
+class ConstantVariable extends Variable {
+  type = "constant"
+  hide = 2
+  query: String
+}
+
+class TextBoxVariable extends Variable {
+  type = "textbox"
+  query: String = ""
+}
+
+/// Time interval choices, e.g. `"1m,5m,10m,30m,1h"`.
+class IntervalVariable extends Variable {
+  type = "interval"
+  query: String
+  auto: Boolean = false
+  auto_count: Int = 30
+  auto_min: String = "10s"
+  refresh: Int = 2
+  options: Listing<VariableOption> = new {}
+}
+
+/// Selects a data source instance of a given plugin type.
+class DataSourceVariable extends SelectableVariable {
+  type = "datasource"
+  /// Data source plugin id, e.g. `"prometheus"`.
+  query: String
+  regex: String = ""
+  refresh: Int = 1
+}
+
+class AdHocVariable extends Variable {
+  type = "adhoc"
+  datasource: DataSourceRef?
+  filters: Listing<AdHocFilter> = new {}
+  baseFilters: Listing<AdHocFilter> = new {}
+}
+
+class AdHocFilter {
+  key: String
+  operator: "=" | "!=" | "=~" | "!~" | "<" | ">"
+  value: String
+  condition: String?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------------------------
+
+local gridColumns = 24
+
+local function maxInt(a: Int, b: Int): Int = if (a > b) a else b
+
+local letters: List<String> = IntSeq(65, 90).map((c) -> c.toChar()).toList()
+
+/// Candidate refIds: A..Z, then AA..ZZ.
+local refIdCandidates: List<String> = letters + letters.flatMap((a) -> letters.map((b) -> a + b))
+
+local function refIdOf(target: Target | Dynamic): String? = target.getPropertyOrNull("refId")
+
+local function withRefIds(targets: Listing<Target | Dynamic>): Listing<Target | Dynamic> =
+  let (list = targets.toList())
+  let (used = list.map((t) -> refIdOf(t)).filterNonNull().toSet())
+  let (free = refIdCandidates.filter((it) -> !used.contains(it)))
+  let (assigned = list.fold(Pair(List(), 0), (acc, t) ->
+    if (refIdOf(t) != null) Pair(acc.first.add(t), acc.second)
+    else Pair(acc.first.add((t) { refId = free[acc.second] }), acc.second + 1)
+  ))
+  new Listing { ...assigned.first }
+
+local class LayoutState {
+  x: Int
+  y: Int
+  /// Height of the tallest panel in the current line.
+  lineHeight: Int
+  nextId: Int
+  placed: List<Element>
+}
+
+/// Start of the next free line.
+local function nextLine(s: LayoutState): Int = s.y + s.lineHeight
+
+local function placePanel(s: LayoutState, p: Panel): LayoutState =
+  let (panelId = p.id ?? s.nextId)
+  let (followingId = if (p.id == null) s.nextId + 1 else s.nextId)
+  if (p.gridPos != null)
+    // continue the flow layout right after an explicitly placed panel
+    let (gp = p.gridPos!!)
+    new LayoutState {
+      x = gp.x + gp.w
+      y = gp.y
+      lineHeight = if (gp.y == s.y) maxInt(s.lineHeight, gp.h) else gp.h
+      nextId = followingId
+      placed = s.placed.add((p) { id = panelId; targets = withRefIds(p.targets) })
+    }
+  else
+    let (wrap = s.x + p.width > gridColumns)
+    let (px = if (wrap) 0 else s.x)
+    let (py = if (wrap) nextLine(s) else s.y)
+    new LayoutState {
+      x = px + p.width
+      y = py
+      lineHeight = if (wrap) p.height else maxInt(s.lineHeight, p.height)
+      nextId = followingId
+      placed = s.placed.add((p) {
+        id = panelId
+        gridPos = new GridPos { x = px; y = py; w = p.width; h = p.height }
+        targets = withRefIds(p.targets)
+      })
+    }
+
+local function placeRow(s: LayoutState, r: Row): LayoutState =
+  let (rowY = r.gridPos?.y ?? nextLine(s))
+  let (rowId = r.id ?? s.nextId)
+  let (children = r.panels.toList().fold(
+    new LayoutState {
+      x = 0
+      y = rowY + 1
+      lineHeight = 0
+      nextId = if (r.id == null) s.nextId + 1 else s.nextId
+      placed = List()
+    },
+    (acc, p) -> placePanel(acc, p)
+  ))
+  let (row = (r) {
+    id = rowId
+    gridPos = r.gridPos ?? new GridPos { x = 0; y = rowY; w = gridColumns; h = 1 }
+    panels = new Listing { ...(if (r.collapsed) children.placed else List()) }
+  })
+  if (r.collapsed)
+    new LayoutState {
+      x = 0
+      y = rowY + 1
+      lineHeight = 0
+      nextId = children.nextId
+      placed = s.placed.add(row)
+    }
+  else
+    (children) { placed = s.placed.add(row) + children.placed }
+
+local function maxId(e: Element): Int =
+  let (own = e.id ?? 0)
+  if (e is Row) e.panels.toList().map((p) -> p.id ?? 0).fold(own, (a, b) -> maxInt(a, b))
+  else own
+
+local laidOutPanels: List<Element> =
+  panels.toList().fold(
+    new LayoutState {
+      x = 0
+      y = 0
+      lineHeight = 0
+      nextId = panels.toList().map((e) -> maxId(e)).fold(0, (a, b) -> maxInt(a, b)) + 1
+      placed = List()
+    },
+    (s, e) -> if (e is Row) placeRow(s, e) else placePanel(s, e as Panel)
+  ).placed
+
+output {
+  value = (module) { panels = new Listing { ...laidOutPanels } }
+  renderer = new JsonRenderer {
+    omitNullProperties = true
+    converters {
+      [ReduceOptions] = (r: ReduceOptions) ->
+        if (r.calcs.isEmpty) (r) { calcs { "lastNotNull" } } else r
+      [Thresholds] = (t: Thresholds) ->
+        let (given = t.steps.toList())
+        new Dynamic {
+          mode = t.mode
+          steps {
+            when (given.isEmpty || given.first.value != null) {
+              new ThresholdStep { color = t.baseColor }
+            }
+            ...given
+          }
+        }
+    }
+  }
+}

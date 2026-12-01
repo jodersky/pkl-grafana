@@ -1,0 +1,140 @@
+amends "../grafana/Dashboard.pkl"
+
+local prom = new Prometheus { uid = "${datasource}" }
+
+uid = "example-service"
+title = "Example Service"
+tags { "example"; "http" }
+refresh = "30s"
+graphTooltip = 1
+
+templating {
+  list {
+    new DataSourceVariable { name = "datasource"; label = "Data source"; query = "prometheus" }
+    new QueryVariable {
+      name = "job"
+      datasource = prom
+      query = "label_values(up, job)"
+      multi = true
+      includeAll = true
+    }
+  }
+}
+
+panels {
+  new StatPanel {
+    title = "Targets up"
+    width = 6
+    height = 4
+    datasource = prom
+    targets { new PrometheusTarget { expr = #"sum(up{job=~"$job"})"# } }
+    options { colorMode = "background"; graphMode = "none" }
+    fieldConfig {
+      defaults {
+        color { mode = "thresholds" }
+        thresholds {
+          steps {
+            new { color = "red" }
+            new { color = "green"; value = 1 }
+          }
+        }
+      }
+    }
+  }
+  new GaugePanel {
+    title = "Error ratio"
+    width = 6
+    height = 4
+    datasource = prom
+    targets {
+      new PrometheusTarget {
+        expr = #"sum(rate(http_requests_total{job=~"$job",code=~"5.."}[5m])) / sum(rate(http_requests_total{job=~"$job"}[5m]))"#
+      }
+    }
+    fieldConfig {
+      defaults {
+        unit = "percentunit"
+        min = 0
+        max = 1
+        thresholds { steps { new { color = "orange"; value = 0.01 }; new { color = "red"; value = 0.05 } } }
+      }
+    }
+  }
+  new TextPanel {
+    title = "About"
+    width = 12
+    height = 4
+    options { content = "Generated with **Pkl**." }
+  }
+
+  new Row {
+    title = "Traffic"
+    panels {
+      new TimeSeriesPanel {
+        title = "Requests by status"
+        datasource = prom
+        targets {
+          new PrometheusTarget {
+            expr = #"sum by (code) (rate(http_requests_total{job=~"$job"}[$__rate_interval]))"#
+            legendFormat = "{{code}}"
+          }
+        }
+        options { legend { displayMode = "table"; placement = "right"; calcs { "mean"; "max" } } }
+        fieldConfig {
+          defaults {
+            unit = "reqps"
+            custom { fillOpacity = 10; stacking { mode = "normal" } }
+          }
+          overrides {
+            new {
+              matcher = new ByRegexp { options = "5.." }
+              properties { new { id = "color"; value = new Dynamic { mode = "fixed"; fixedColor = "red" } } }
+            }
+          }
+        }
+      }
+      new TimeSeriesPanel {
+        title = "Latency"
+        datasource = prom
+        targets {
+          for (q in List(0.5, 0.9, 0.99)) {
+            new PrometheusTarget {
+              expr = #"histogram_quantile(\#(q), sum by (le) (rate(http_request_duration_seconds_bucket{job=~"$job"}[$__rate_interval])))"#
+              legendFormat = "p\((q * 100).toInt())"
+            }
+          }
+        }
+        fieldConfig { defaults { unit = "s" } }
+      }
+    }
+  }
+
+  new Row {
+    title = "Details"
+    collapsed = true
+    panels {
+      new TablePanel {
+        title = "Instances"
+        width = 24
+        datasource = prom
+        targets { new PrometheusTarget { expr = #"up{job=~"$job"}"#; instant = true; format = "table" } }
+        transformations {
+          new { id = "organize"; options { excludeByName { ["Time"] = true; ["__name__"] = true } } }
+        }
+        fieldConfig {
+          defaults {
+            custom { align = "left" }
+            mappings {
+              new ValueMap {
+                options {
+                  ["0"] { text = "Down"; color = "red" }
+                  ["1"] { text = "Up"; color = "green" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
