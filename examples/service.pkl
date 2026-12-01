@@ -106,6 +106,23 @@ panels {
         }
         fieldConfig { defaults { unit = "s" } }
       }
+      new HeatmapPanel {
+        title = "Latency distribution"
+        width = 24
+        datasource = prom
+        targets {
+          new PrometheusTarget {
+            expr = #"sum by (le) (increase(http_request_duration_seconds_bucket{job=~"$job"}[$__rate_interval]))"#
+            format = "heatmap"
+            legendFormat = "{{le}}"
+          }
+        }
+        options {
+          color { mode = "scheme"; scheme = "Spectral" }
+          rowsFrame { layout = "le" }
+          yAxis { unit = "s" }
+        }
+      }
     }
   }
 

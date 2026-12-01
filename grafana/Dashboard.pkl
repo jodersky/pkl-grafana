@@ -269,7 +269,7 @@ abstract class Panel extends Element {
   options: Dynamic | Typed = new Dynamic {}
 }
 
-/// Any panel type not modelled by a dedicated class (e.g. `"heatmap"`, `"state-timeline"`,
+/// Any panel type not modelled by a dedicated class (e.g. `"histogram"`, `"nodeGraph"`,
 /// or third-party plugins). Options are untyped.
 class GenericPanel extends Panel {
   options: Dynamic = new {}
@@ -309,41 +309,81 @@ class TimeSeriesOptions {
   legend: LegendOptions = new {}
   tooltip: TooltipOptions = new {}
   timezone: Listing<String>?
+  annotations: VizAnnotations?
 }
 
-/// Field config for graph-like panels (`timeseries`, `barchart`, `trend`, ...).
-class GraphFieldConfig {
-  drawStyle: ("line" | "bars" | "points")?
-  lineInterpolation: ("linear" | "smooth" | "stepBefore" | "stepAfter")?
-  lineWidth: Int(isBetween(0, 10))?
-  lineStyle: LineStyle?
-  fillOpacity: Int(isBetween(0, 100))?
-  gradientMode: ("none" | "opacity" | "hue" | "scheme")?
-  showPoints: ("auto" | "never" | "always")?
-  pointSize: Int?
-  /// `true`, `false`, or a threshold in milliseconds below which gaps are connected.
-  spanNulls: (Boolean | Number)?
-  insertNulls: (Boolean | Number)?
-  barAlignment: Int(isBetween(-1, 1))?
-  barWidthFactor: Number?
-  stacking: Stacking?
-  axisPlacement: ("auto" | "left" | "right" | "top" | "bottom" | "hidden")?
-  axisLabel: String?
+/// Axis settings shared by graph-like panels (`common.AxisConfig` upstream).
+open class AxisConfig {
+  axisPlacement: AxisPlacement?
   axisColorMode: ("text" | "series")?
-  axisBorderShow: Boolean?
-  axisCenteredZero: Boolean?
+  axisLabel: String?
+  axisWidth: Number?
   axisSoftMin: Number?
   axisSoftMax: Number?
   axisGridShow: Boolean?
   scaleDistribution: ScaleDistribution?
-  thresholdsStyle: ThresholdsStyle?
-  hideFrom: HideFrom?
-  transform: ("constant" | "negative-Y")?
+  axisCenteredZero: Boolean?
+  axisBorderShow: Boolean?
 }
 
+typealias AxisPlacement = "auto" | "top" | "right" | "bottom" | "left" | "hidden"
+
+/// [AxisConfig] plus the ability to hide series (`AxisConfig & HideableFieldConfig` upstream).
+open class AxisFieldConfig extends AxisConfig {
+  hideFrom: HideFrom?
+}
+
+/// Field config for the `timeseries` panel (`common.GraphFieldConfig` upstream).
+class GraphFieldConfig extends AxisFieldConfig {
+  drawStyle: ("line" | "bars" | "points")?
+  // line
+  lineColor: String?
+  lineWidth: Number(isBetween(0, 10))?
+  lineInterpolation: ("linear" | "smooth" | "stepBefore" | "stepAfter")?
+  lineStyle: LineStyle?
+  /// `true`, `false`, or a threshold in milliseconds below which gaps are connected.
+  spanNulls: (Boolean | Number)?
+  insertNulls: (Boolean | Number)?
+  // fill
+  fillColor: String?
+  fillOpacity: Number(isBetween(0, 100))?
+  /// Display name of a series to fill the area down to.
+  fillBelowTo: String?
+  gradientMode: GradientMode?
+  // points
+  showPoints: VisibilityMode?
+  pointSize: Number?
+  pointColor: String?
+  pointSymbol: String?
+  // bars
+  /// `-1`: before, `0`: center, `1`: after.
+  barAlignment: Int(isBetween(-1, 1))?
+  barWidthFactor: Number?
+  barMaxWidth: Number?
+
+  stacking: Stacking?
+  thresholdsStyle: ThresholdsStyle?
+  transform: ("constant" | "negative-Y")?
+  showValues: Boolean?
+}
+
+typealias VisibilityMode = "auto" | "never" | "always"
+
+typealias GradientMode = "none" | "opacity" | "hue" | "scheme"
+
 class LineStyle {
-  fill: ("solid" | "dash" | "dot" | "square") = "solid"
+  fill: ("solid" | "dash" | "dot" | "square" | "accessible") = "solid"
   dash: Listing<Number>?
+}
+
+/// Annotation display settings for graph-like panels.
+class VizAnnotations {
+  /// Breaks out each annotation frame into multiple lanes on the x-axis.
+  multiLane: Boolean?
+  /// Any value > 0 enables clustering.
+  clustering: Number?
+  lines: Dynamic?
+  regions: Dynamic?
 }
 
 class Stacking {
@@ -430,8 +470,9 @@ class ReduceOptions {
 }
 
 class TextSize {
-  titleSize: Int?
-  valueSize: Int?
+  titleSize: Number?
+  valueSize: Number?
+  percentSize: Number?
 }
 
 // --- table -----------------------------------------------------------------------------------
@@ -542,14 +583,225 @@ class LogsOptions {
   sortOrder: ("Descending" | "Ascending")?
 }
 
+// --- bar chart -------------------------------------------------------------------------------
+// Types follow `public/app/plugins/panel/barchart/panelcfg.cue` in the Grafana repository.
+
+/// Bar chart for categorical (non-time) data.
+class BarChartPanel extends Panel {
+  type = "barchart"
+  options: BarChartOptions = new {}
+  fieldConfig: BarChartPanelFieldConfig = new {}
+}
+
+class BarChartPanelFieldConfig extends FieldConfig {
+  defaults: BarChartFieldDefaults = new {}
+}
+
+class BarChartFieldDefaults extends FieldDefaults {
+  custom: BarChartFieldConfig = new {}
+}
+
+class BarChartOptions {
+  legend: LegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+  text: TextSize?
+  /// Field to use for the x axis; defaults to the first string or time field.
+  xField: String?
+  /// Sibling field whose color is used to color each bar.
+  colorByField: String?
+  orientation: ("auto" | "vertical" | "horizontal") = "auto"
+  barRadius: Number(isBetween(0, 0.5))?
+  xTickLabelRotation: Int(isBetween(-90, 90)) = 0
+  /// Maximum label length before truncation.
+  xTickLabelMaxLength: Int(this >= 0)?
+  /// Spacing between x axis labels; negative values skip backwards.
+  xTickLabelSpacing: Int?
+  stacking: ("none" | "normal" | "percent") = "none"
+  showValue: VisibilityMode = "auto"
+  /// Bar width, from 0 (min) to 1 (max).
+  barWidth: Number(isBetween(0, 1)) = 0.97
+  /// Group width, from 0 (min) to 1 (max).
+  groupWidth: Number(isBetween(0, 1)) = 0.7
+  /// Highlights the entire bar area and shows the tooltip when hovering it.
+  fullHighlight: Boolean = false
+}
+
+class BarChartFieldConfig extends AxisFieldConfig {
+  lineWidth: Int(isBetween(0, 10))?
+  fillOpacity: Int(isBetween(0, 100))?
+  gradientMode: GradientMode?
+  thresholdsStyle: ThresholdsStyle?
+}
+
+// --- state timeline --------------------------------------------------------------------------
+// Types follow `public/app/plugins/panel/state-timeline/panelcfg.cue` in the Grafana repository.
+
+/// Shows state changes over time, one row per series.
+class StateTimelinePanel extends Panel {
+  type = "state-timeline"
+  options: StateTimelineOptions = new {}
+  fieldConfig: StateTimelinePanelFieldConfig = new {}
+}
+
+class StateTimelinePanelFieldConfig extends FieldConfig {
+  defaults: StateTimelineFieldDefaults = new {}
+}
+
+class StateTimelineFieldDefaults extends FieldDefaults {
+  custom: StateTimelineFieldConfig = new {}
+}
+
+class StateTimelineOptions {
+  legend: LegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+  timezone: Listing<String>?
+  annotations: VizAnnotations?
+  showValue: VisibilityMode = "auto"
+  /// Row height as a fraction of the available space.
+  rowHeight: Number(this <= 1) = 0.9
+  /// Merge equal consecutive values.
+  mergeValues: Boolean?
+  alignValue: ("left" | "center" | "right")?
+  /// Rows per page; `0` disables pagination.
+  perPage: Number(this >= 0)?
+}
+
+class StateTimelineFieldConfig extends AxisFieldConfig {
+  lineWidth: Int(isBetween(0, 10))?
+  fillOpacity: Int(isBetween(0, 100))?
+}
+
+// --- heatmap ---------------------------------------------------------------------------------
+// Types follow `public/app/plugins/panel/heatmap/panelcfg.cue` and
+// `packages/grafana-schema/src/common/heatmap.cue` in the Grafana repository.
+
+class HeatmapPanel extends Panel {
+  type = "heatmap"
+  options: HeatmapOptions = new {}
+  fieldConfig: HeatmapPanelFieldConfig = new {}
+}
+
+class HeatmapPanelFieldConfig extends FieldConfig {
+  defaults: HeatmapFieldDefaults = new {}
+}
+
+class HeatmapFieldDefaults extends FieldDefaults {
+  custom: HeatmapFieldConfig = new {}
+}
+
+class HeatmapFieldConfig {
+  hideFrom: HideFrom?
+  scaleDistribution: ScaleDistribution?
+}
+
+class HeatmapOptions {
+  annotations: VizAnnotations?
+  /// Calculate buckets from the data. Leave `false` for data that is already bucketed, such as
+  /// Prometheus histograms queried with `format = "heatmap"`.
+  calculate: Boolean = false
+  /// Bucketing, used when [calculate] is `true`.
+  calculation: HeatmapCalculation?
+  color: HeatmapColor = new {}
+  /// Hides cells whose value is within this range (by default, cells that are ~0).
+  filterValues: HeatmapFilterValues?
+  /// How to read pre-bucketed data, used when [calculate] is `false`.
+  rowsFrame: HeatmapRowsFrame?
+  showValue: VisibilityMode = "auto"
+  cellGap: Int(isBetween(0, 25))?
+  cellRadius: Number?
+  cellValues: HeatmapCellValues?
+  yAxis: HeatmapYAxis = new {}
+  legend: HeatmapLegend = new {}
+  tooltip: HeatmapTooltip = new {}
+  exemplars: HeatmapExemplars = new {}
+  selectionMode: ("x" | "y" | "xy")?
+}
+
+class HeatmapCalculation {
+  xBuckets: HeatmapBuckets?
+  yBuckets: HeatmapBuckets?
+}
+
+class HeatmapBuckets {
+  /// `"size"`: [value] is the bucket size; `"count"`: [value] is the number of buckets.
+  mode: ("size" | "count")?
+  value: String?
+  scale: ScaleDistribution?
+}
+
+class HeatmapColor {
+  mode: ("opacity" | "scheme")?
+  /// Color scheme, e.g. `"Oranges"`, `"Spectral"`, `"RdYlGn"`, `"Viridis"`.
+  scheme: String = "Oranges"
+  /// Color to use in `"opacity"` mode.
+  fill: String = "dark-orange"
+  scale: ("linear" | "exponential")?
+  /// Exponent for the `"exponential"` scale.
+  exponent: Number = 0.5
+  steps: Int(isBetween(2, 128)) = 64
+  reverse: Boolean = false
+  min: Number?
+  max: Number?
+}
+
+class HeatmapFilterValues {
+  /// Hide cells with values less than or equal to this.
+  le: Number?
+  /// Hide cells with values greater than or equal to this.
+  ge: Number?
+}
+
+class HeatmapRowsFrame {
+  /// Name of the cell value.
+  value: String?
+  /// Whether bucket bounds are upper (`"le"`) or lower (`"ge"`) bounds.
+  layout: ("le" | "ge" | "unknown" | "auto")?
+  yBucketScale: ScaleDistribution?
+}
+
+class HeatmapCellValues {
+  unit: String?
+  decimals: Number?
+}
+
+class HeatmapYAxis extends AxisConfig {
+  unit: String?
+  reverse: Boolean?
+  decimals: Number?
+  min: Number?
+  max: Number?
+}
+
+class HeatmapLegend {
+  show: Boolean = true
+  placement: ("bottom" | "right")?
+  width: (Number | String)?
+}
+
+class HeatmapTooltip {
+  mode: ("single" | "multi" | "none") = "single"
+  maxWidth: Number?
+  maxHeight: Number?
+  /// Shows a histogram of the y-axis values in the tooltip.
+  yHistogram: Boolean = false
+  /// Shows the color scale in the tooltip header.
+  showColorScale: Boolean = false
+}
+
+class HeatmapExemplars {
+  color: String = "rgba(255,0,255,0.7)"
+}
+
 // --- shared options --------------------------------------------------------------------------
 
 open class LegendOptions {
   showLegend: Boolean = true
   displayMode: ("list" | "table" | "hidden") = "list"
-  placement: ("bottom" | "right" | "top") = "bottom"
+  placement: ("bottom" | "right") = "bottom"
+  overflow: ("ellipsis" | "wrap")?
   calcs: Listing<Reducer> = new {}
-  width: Number?
+  width: (Number | String)?
+  limit: Number?
   sortBy: String?
   sortDesc: Boolean?
   asTable: Boolean?
