@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Publish the Pkl package by uploading its metadata and zip to a web server.
+# Bump `version` in grafana/PklProject first.
+set -euo pipefail
+cd "$(dirname "$0")/../grafana"
+
+release="$(pkl eval -x package.name PklProject)@$(pkl eval -x package.version PklProject)"
+
+pkl project package # runs apiTests; fails if this version is already published
+
+scp ".out/$release/"* primary:/srv/www/pkg.crashbox.io/pkl-grafana/ # metadata, zip and their .sha256
+
+# git fetch origin gh-pages
+# git worktree add --detach .pages origin/gh-pages
+# trap 'git worktree remove --force .pages' EXIT
+# cp ".out/$release/$release" ".out/$release/$release.zip" .pages/
+# git -C .pages add .
+# git -C .pages commit -m "Publish $release"
+# git -C .pages push origin HEAD:gh-pages
+
+# git tag "$release"
+# git push origin "$release"
+

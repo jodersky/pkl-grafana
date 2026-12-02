@@ -1,0 +1,22 @@
+amends "pkl:Project"
+
+package {
+  name = "grafana"
+  // Bump before running `scripts/release`; a published version must never change.
+  version = "0.1.0"
+  description = "Pkl templates for Grafana dashboards"
+
+  // Both the package metadata (at `<baseUri>@<version>`) and the zip are served from
+  // pkg.crashbox.io, where `scripts/release` uploads them.
+  baseUri = "package://pkg.crashbox.io/pkl-grafana/\(name)"
+  packageZipUrl = "https://pkg.crashbox.io/pkl-grafana/\(name)@\(version).zip"
+
+  // The package contains every file in this directory except the tests.
+  exclude { "tests/**" }
+
+  // Run by `pkl project package`, which refuses to package if they fail.
+  apiTests { "tests/v1/Dashboard.pkl"; "tests/v2/Dashboard.pkl" }
+}
+
+// Run by `pkl test` without arguments (from this directory).
+tests { "tests/v1/Dashboard.pkl"; "tests/v2/Dashboard.pkl" }

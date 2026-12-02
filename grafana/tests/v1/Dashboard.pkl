@@ -1,0 +1,204 @@
+/// Tests for the dashboard template.
+///
+/// Dashboards are rendered to JSON and parsed back, so the facts check what Grafana receives,
+/// including the layout, id and refId assignment and renderer conversions.
+amends "pkl:test"
+
+import "pkl:json"
+import "../../v1/Dashboard.pkl"
+
+local parser = new json.Parser {}
+
+local function dashboard(elements: Listing<Dashboard.Element>): Dashboard =
+  (Dashboard) {
+    title = "test"
+    panels = elements
+  }
+
+local function render(d: Dashboard): Dynamic = parser.parse(d.output.text) as Dynamic
+
+local function rendered(elements: Listing<Dashboard.Element>): List<Dynamic> =
+  render(dashboard(elements)).panels.toList()
+
+/// `[x, y, w, h]` of a rendered element.
+local function pos(p: Dynamic): List<Int> = List(p.gridPos.x, p.gridPos.y, p.gridPos.w, p.gridPos.h)
+
+local function positions(elements: Listing<Dashboard.Element>): List<List<Int>> =
+  rendered(elements).map((p) -> pos(p))
+
+local function text(w: Int, h: Int): Dashboard.TextPanel = new {
+  width = w
+  height = h
+}
+
+local function prom(queries: Listing<Dashboard.Target | Dynamic>): Dashboard.TimeSeriesPanel =
+  new { targets = queries }
+
+local function refIds(p: Dynamic): List<String> = p.targets.toList().map((t) -> t.refId)
+
+local function thresholdSteps(t: Dashboard.Thresholds): List<Dynamic> =
+  rendered(new Listing { new Dashboard.StatPanel { fieldConfig { defaults { thresholds = t } } } })
+    .first.fieldConfig.defaults.thresholds.steps.toList()
+
+/// The error message of rendering [elements], or `null` if it renders fine.
+local function renderError(elements: Listing<Dashboard.Element>): String? =
+  module.catchOrNull(() -> dashboard(elements).output.text)
+
+facts {
+  ["layout: panels flow left to right and wrap at 24 columns"] {
+    positions(new Listing { text(12, 8); text(12, 8); text(12, 8) })
+      == List(List(0, 0, 12, 8), List(12, 0, 12, 8), List(0, 8, 12, 8))
+    positions(new Listing { text(6, 4); text(6, 4); text(6, 4); text(6, 4); text(6, 4) }).last
+      == List(0, 4, 6, 4)
+  }
+
+  ["layout: a wrapped line starts below the tallest panel of the previous line"] {
+    positions(new Listing { text(12, 4); text(12, 10); text(24, 2) }).last == List(0, 10, 24, 2)
+  }
+
+  ["layout: default size is 12x8"] {
+    positions(new Listing { new Dashboard.TextPanel {} }) == List(List(0, 0, 12, 8))
+  }
+
+  ["layout: explicit gridPos is kept and flow continues after it"] {
+    positions(new Listing {
+      new Dashboard.TextPanel { gridPos { x = 6; y = 10; w = 6; h = 3 } }
+      text(6, 3)
+      text(18, 3)
+    }) == List(List(6, 10, 6, 3), List(12, 10, 6, 3), List(0, 13, 18, 3))
+  }
+
+  ["layout: expanded rows are flattened, with their panels below them"] {
+    let (ps = rendered(new Listing {
+      text(24, 5)
+      new Dashboard.Row { title = "r"; panels { text(12, 8); text(12, 8) } }
+      text(24, 2)
+    }))
+      ps.map((p) -> p.type) == List("text", "row", "text", "text", "text")
+      && ps.map((p) -> pos(p))
+        == List(List(0, 0, 24, 5), List(0, 5, 24, 1), List(0, 6, 12, 8), List(12, 6, 12, 8), List(0, 14, 24, 2))
+      && ps[1].panels.isEmpty
+  }
+
+  ["layout: collapsed rows contain their panels and take up one grid unit"] {
+    let (ps = rendered(new Listing {
+      new Dashboard.Row { title = "r"; collapsed = true; panels { text(12, 8) } }
+      text(24, 2)
+    }))
+      ps.map((p) -> p.type) == List("row", "text")
+      && pos(ps[0]) == List(0, 0, 24, 1)
+      && ps[0].panels.toList().map((p) -> pos(p)) == List(List(0, 1, 12, 8))
+      && pos(ps[1]) == List(0, 1, 24, 2)
+  }
+
+  ["ids: assigned in order, including rows and their panels"] {
+    rendered(new Listing {
+      text(12, 8)
+      new Dashboard.Row { panels { text(12, 8) } }
+      new Dashboard.Row { collapsed = true; panels { text(12, 8) } }
+    }).flatMap((p) -> List(p.id) + (p.getPropertyOrNull("panels")?.toList()?.map((c) -> c.id) ?? List()))
+      == List(1, 2, 3, 4, 5)
+  }
+
+  ["ids: explicit ids are kept and auto ids start after the largest one"] {
+    rendered(new Listing {
+      text(12, 8)
+      new Dashboard.TextPanel { id = 7 }
+      new Dashboard.Row { collapsed = true; panels { new Dashboard.TextPanel { id = 42 } } }
+    }).map((p) -> p.id) == List(43, 7, 44)
+  }
+
+  ["refIds: assigned A, B, C, ..."] {
+    refIds(rendered(new Listing {
+      prom(new Listing {
+        new Dashboard.PrometheusTarget { expr = "a" }
+        new Dashboard.PrometheusTarget { expr = "b" }
+        new Dashboard.PrometheusTarget { expr = "c" }
+      })
+    }).first) == List("A", "B", "C")
+  }
+
+  ["refIds: explicit refIds are kept and skipped when assigning"] {
+    refIds(rendered(new Listing {
+      prom(new Listing {
+        new Dashboard.PrometheusTarget { expr = "a" }
+        new Dashboard.PrometheusTarget { expr = "b"; refId = "A" }
+        new Dynamic { rawSql = "select 1" }
+      })
+    }).first) == List("B", "A", "C")
+  }
+
+  ["refIds: assigned per panel"] {
+    rendered(new Listing {
+      prom(new Listing { new Dashboard.PrometheusTarget { expr = "a" } })
+      prom(new Listing { new Dashboard.PrometheusTarget { expr = "b" } })
+    }).map((p) -> refIds(p)) == List(List("A"), List("A"))
+  }
+
+  ["thresholds: a base step is prepended when the first step has a value"] {
+    let (steps = thresholdSteps(new Dashboard.Thresholds { steps { new { color = "red"; value = 80 } } }))
+      steps.map((s) -> s.color) == List("green", "red")
+      && !steps[0].hasProperty("value")
+      && steps[1].value == 80
+  }
+
+  ["thresholds: the base color is configurable"] {
+    thresholdSteps(new Dashboard.Thresholds { baseColor = "blue"; steps { new { color = "red"; value = 1 } } })
+      .first.color == "blue"
+  }
+
+  ["thresholds: no base step is prepended when the first step has no value"] {
+    thresholdSteps(new Dashboard.Thresholds { steps { new { color = "red" }; new { color = "green"; value = 1 } } })
+      .map((s) -> s.color) == List("red", "green")
+  }
+
+  ["thresholds: no steps renders just the base step"] {
+    thresholdSteps(new Dashboard.Thresholds {}).map((s) -> s.color) == List("green")
+  }
+
+  ["reduce options: empty calcs render as lastNotNull, explicit calcs are kept"] {
+    let (ps = rendered(new Listing {
+      new Dashboard.StatPanel {}
+      new Dashboard.StatPanel { options { reduceOptions { calcs { "mean"; "p95" } } } }
+    }))
+      ps[0].options.reduceOptions.calcs.toList() == List("lastNotNull")
+      && ps[1].options.reduceOptions.calcs.toList() == List("mean", "p95")
+  }
+
+  ["rendering: null properties and hidden properties are omitted"] {
+    let (p = rendered(new Listing { text(6, 4) }).first)
+      !p.hasProperty("description")
+      && !p.hasProperty("width")
+      && !p.hasProperty("height")
+      && !render(dashboard(new Listing {})).hasProperty("uid")
+  }
+
+  ["constraints: invalid values are rejected"] {
+    renderError(new Listing { text(25, 8) })!!.contains("isBetween(1, 24)")
+    renderError(new Listing {
+      new Dashboard.StatPanel { options { reduceOptions { calcs { "p100" } } } }
+    }) != null
+    renderError(new Listing { new Dashboard.HeatmapPanel { options { color { steps = 200 } } } })!!
+      .contains("isBetween(2, 128)")
+    renderError(new Listing { new Dashboard.TablePanel { options { footer {} } } })!!.contains("!isEmpty")
+    module.catchOrNull(() -> (Dashboard) { title = "t"; uid = "x".repeat(41) }.output.text) != null
+    module.catchOrNull(() ->
+      (Dashboard) {
+        title = "t"
+        templating { list { new Dashboard.CustomVariable { name = "not-valid"; query = "a" } } }
+      }.output.text
+    ) != null
+  }
+
+  ["constraints: valid values are accepted"] {
+    renderError(new Listing {
+      text(24, 1)
+      new Dashboard.StatPanel { options { reduceOptions { calcs { "p1"; "p99"; "lastNotNull" } } } }
+      new Dashboard.HeatmapPanel { options { color { steps = 128 } } }
+    }) == null
+  }
+
+  ["examples: committed JSON is up to date"] {
+    import("../../../examples/v1/service.pkl").output.text == read("../../../examples/v1/service.json").text
+  }
+}

@@ -1,9 +1,10 @@
-/// A Pkl template for Grafana dashboards (dashboard JSON model, `schemaVersion` 41 / Grafana 11–12).
+/// A Pkl template for Grafana dashboards, using the classic dashboard JSON model (`schemaVersion` 41).
+/// This is the JSON accepted by Grafana's `/api/dashboards` HTTP API and by file provisioning.
 ///
 /// Usage:
 ///
 /// ```
-/// amends "grafana/Dashboard.pkl"
+/// amends "@grafana/v1/Dashboard.pkl"
 ///
 /// uid = "my-service"
 /// title = "My Service"
@@ -26,7 +27,7 @@
 /// - Rows contain their panels in [Row.panels]; for expanded rows these are flattened into the
 ///   top-level panel list as Grafana expects.
 @ModuleInfo { minPklVersion = "0.25.0" }
-open module grafana.Dashboard
+open module grafana.v1.Dashboard
 
 // ---------------------------------------------------------------------------------------------
 // Dashboard

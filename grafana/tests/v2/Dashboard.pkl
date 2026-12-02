@@ -1,0 +1,255 @@
+/// Tests for the v2 dashboard template.
+///
+/// Dashboards are rendered to JSON and parsed back, so the facts check what Grafana receives:
+/// the `{kind, spec}` wrapping, collected elements, ids, refIds, layout and renderer conversions.
+amends "pkl:test"
+
+import "pkl:json"
+import "../../v2/Dashboard.pkl"
+
+local parser = new json.Parser {}
+
+local function dashboard(l: Dashboard.Layout): Dashboard =
+  (Dashboard) {
+    metadata { name = "test" }
+    spec {
+      title = "test"
+      layout = l
+    }
+  }
+
+local function render(d: Dashboard): Dynamic = parser.parse(d.output.text) as Dynamic
+
+local function renderLayout(l: Dashboard.Layout): Dynamic = render(dashboard(l)).spec
+
+local function grid(elements: Listing<Dashboard.GridItem | Dashboard.Element | String>): Dashboard.GridLayout =
+  new { items = elements }
+
+local function autoGrid(elements: Listing<Dashboard.AutoGridItem | Dashboard.Element | String>): Dashboard.AutoGridLayout =
+  new { items = elements }
+
+local function text(t: String): Dashboard.TextPanel = new { title = t }
+
+local function item(w: Int, h: Int): Dashboard.GridItem = new {
+  width = w
+  height = h
+  element = new Dashboard.TextPanel {}
+}
+
+/// `[x, y, width, height]` of the rendered grid items.
+local function positions(elements: Listing<Dashboard.GridItem | Dashboard.Element | String>): List<List<Int>> =
+  renderLayout(grid(elements)).layout.spec.items.toList()
+    .map((i) -> List(i.spec.x, i.spec.y, i.spec.width, i.spec.height))
+
+/// Element names referenced by a rendered grid or auto grid layout.
+local function references(layout: Dynamic): List<String> =
+  layout.spec.items.toList().map((i) -> i.spec.element.name)
+
+local function queryOf(panel: Dynamic): List<Dynamic> = panel.spec.data.spec.queries.toList()
+
+local function fieldDefaults(p: Dashboard.Panel): Dynamic =
+  renderLayout(autoGrid(new Listing { p })).elements.getProperty("panel-1").spec.vizConfig.spec.fieldConfig.defaults
+
+local function renderError(d: Dashboard): String? = module.catchOrNull(() -> d.output.text)
+
+facts {
+  ["resource: rendered as a dashboard.grafana.app/v2 Dashboard"] {
+    let (r = render((Dashboard) {
+      metadata { name = "my-dash"; folder = "infra"; labels { ["team"] = "a" } }
+      spec { title = "t" }
+    }))
+      r.apiVersion == "dashboard.grafana.app/v2"
+      && r.kind == "Dashboard"
+      && r.metadata.name == "my-dash"
+      && r.metadata.annotations.getProperty("grafana.app/folder") == "infra"
+      && r.metadata.labels.getProperty("team") == "a"
+      && r.spec.title == "t"
+  }
+
+  ["resource: no folder annotation unless a folder is set"] {
+    render(dashboard(autoGrid(new Listing {}))).metadata.annotations.toMap().isEmpty
+  }
+
+  ["kinds: objects are wrapped as kind and spec, with envelope properties outside the spec"] {
+    let (p = renderLayout(autoGrid(new Listing {
+      new Dashboard.TimeSeriesPanel {
+        title = "p"
+        data {
+          queries {
+            new Dashboard.PrometheusQuery { datasource { name = "prom" }; expr = "up" }
+          }
+        }
+      }
+    })).elements.getProperty("panel-1"))
+      p.kind == "Panel"
+      && p.spec.title == "p"
+      && p.spec.vizConfig.kind == "VizConfig"
+      && p.spec.vizConfig.group == "timeseries"
+      && p.spec.data.kind == "QueryGroup"
+      && queryOf(p).first.kind == "PanelQuery"
+      && queryOf(p).first.spec.query.kind == "DataQuery"
+      && queryOf(p).first.spec.query.group == "prometheus"
+      && queryOf(p).first.spec.query.version == "v0"
+      && queryOf(p).first.spec.query.datasource.name == "prom"
+      && queryOf(p).first.spec.query.spec.expr == "up"
+      && !queryOf(p).first.spec.query.spec.hasProperty("group")
+  }
+
+  ["kinds: extraSpec adds properties to the spec"] {
+    let (q = queryOf(renderLayout(autoGrid(new Listing {
+      new Dashboard.TablePanel {
+        data { queries { new Dashboard.DataQuery { group = "postgres"; extraSpec { ["rawSql"] = "select 1" } } } }
+      }
+    })).elements.getProperty("panel-1")).first.spec.query)
+      q.group == "postgres" && q.spec.rawSql == "select 1"
+  }
+
+  ["elements: inline panels are collected into elements and referenced from the layout"] {
+    let (s = renderLayout(autoGrid(new Listing { text("a"); text("b") })))
+      s.elements.toMap().keys == Set("panel-1", "panel-2")
+      && s.elements.getProperty("panel-1").spec.title == "a"
+      && s.elements.getProperty("panel-2").spec.title == "b"
+      && references(s.layout) == List("panel-1", "panel-2")
+      && s.layout.spec.items.toList().first.spec.element.kind == "ElementReference"
+  }
+
+  ["elements: explicit names are used"] {
+    let (s = renderLayout(autoGrid(new Listing { new Dashboard.TextPanel { name = "intro" } })))
+      references(s.layout) == List("intro") && s.elements.toMap().keys == Set("intro")
+  }
+
+  ["elements: strings refer to spec.elements, whose ids come first"] {
+    let (s = render((Dashboard) {
+      metadata { name = "t" }
+      spec {
+        title = "t"
+        elements { ["shared"] = new Dashboard.TextPanel {} }
+        layout = new Dashboard.AutoGridLayout { items { "shared"; new Dashboard.TextPanel {}; "shared" } }
+      }
+    }).spec)
+      references(s.layout) == List("shared", "panel-2", "shared")
+      && s.elements.getProperty("shared").spec.id == 1
+      && s.elements.getProperty("panel-2").spec.id == 2
+  }
+
+  ["ids: assigned in order through nested layouts, after the largest explicit id"] {
+    let (s = renderLayout(new Dashboard.TabsLayout {
+      tabs {
+        new { layout { items { text("a"); new Dashboard.TextPanel { id = 10 } } } }
+        new {
+          layout = new Dashboard.RowsLayout {
+            rows {
+              new { layout = grid(new Listing { text("b") }) }
+              new { layout { items { text("c") } } }
+            }
+          }
+        }
+      }
+    }))
+      s.elements.toMap().values.map((e) -> e.spec.id).toList().sort() == List(10, 11, 12, 13)
+      && s.layout.spec.tabs.toList()[1].spec.layout.spec.rows.toList()
+        .map((r) -> references(r.spec.layout)) == List(List("panel-12"), List("panel-13"))
+      && references(s.layout.spec.tabs.toList()[0].spec.layout) == List("panel-11", "panel-10")
+  }
+
+  ["queries: bare queries are wrapped and get refIds, explicit refIds are kept and skipped"] {
+    queryOf(renderLayout(autoGrid(new Listing {
+      new Dashboard.TimeSeriesPanel {
+        data {
+          queries {
+            new Dashboard.PrometheusQuery { expr = "a" }
+            new Dashboard.PanelQuery { refId = "A"; query = new Dashboard.PrometheusQuery { expr = "b" } }
+            new Dashboard.PanelQuery { `hidden` = true; query = new Dashboard.PrometheusQuery { expr = "c" } }
+          }
+        }
+      }
+    })).elements.getProperty("panel-1")).map((q) -> List(q.spec.refId, q.spec.query.spec.expr, q.spec.`hidden`))
+      == List(List("B", "a", false), List("A", "b", false), List("C", "c", true))
+  }
+
+  ["grid: items flow left to right and wrap below the tallest item"] {
+    positions(new Listing { item(12, 4); item(12, 10); item(24, 2) })
+      == List(List(0, 0, 12, 4), List(12, 0, 12, 10), List(0, 10, 24, 2))
+  }
+
+  ["grid: elements given directly are 12x8 items"] {
+    positions(new Listing { text("a"); text("b"); text("c") })
+      == List(List(0, 0, 12, 8), List(12, 0, 12, 8), List(0, 8, 12, 8))
+  }
+
+  ["grid: explicit positions are kept and flow continues after them"] {
+    positions(new Listing { (item(6, 3)) { x = 6; y = 10 }; item(6, 3); item(18, 3) })
+      == List(List(6, 10, 6, 3), List(12, 10, 6, 3), List(0, 13, 18, 3))
+  }
+
+  ["grid: each nested grid is laid out from the top"] {
+    renderLayout(new Dashboard.RowsLayout {
+      rows {
+        new { layout = grid(new Listing { item(24, 5) }) }
+        new { layout = grid(new Listing { item(24, 5) }) }
+      }
+    }).layout.spec.rows.toList().map((r) -> r.spec.layout.spec.items.toList().first.spec.y)
+      == List(0, 0)
+  }
+
+  ["field config: color and thresholds are left out unless set"] {
+    let (d = fieldDefaults(new Dashboard.StatPanel {}))
+      !d.hasProperty("color") && !d.hasProperty("thresholds")
+  }
+
+  ["field config: a base threshold step with an explicit null value is prepended"] {
+    let (t = fieldDefaults(new Dashboard.StatPanel {
+      fieldConfig { defaults { thresholds { steps { new { color = "red"; value = 80 } } } } }
+    }).thresholds)
+      t.mode == "absolute"
+      && t.steps.toList().map((s) -> s.color) == List("green", "red")
+      && t.steps.toList()[0].hasProperty("value")
+      && t.steps.toList()[0].value == null
+      && t.steps.toList()[1].value == 80
+  }
+
+  ["field config: no base step is prepended when the first step has no value"] {
+    fieldDefaults(new Dashboard.StatPanel {
+      fieldConfig { defaults { thresholds { steps { new { color = "red" }; new { color = "green"; value = 1 } } } } }
+    }).thresholds.steps.toList().map((s) -> s.color) == List("red", "green")
+  }
+
+  ["field config: open range mappings render explicit nulls"] {
+    let (o = fieldDefaults(new Dashboard.StatPanel {
+      fieldConfig {
+        defaults {
+          mappings { new Dashboard.RangeMap { options { to = 10; result { text = "low" } } } }
+        }
+      }
+    }).mappings.toList().first.options)
+      o.hasProperty("from") && o.from == null && o.to == 10 && o.result.text == "low"
+  }
+
+  ["options: empty reducer calcs render as lastNotNull"] {
+    renderLayout(autoGrid(new Listing { new Dashboard.StatPanel {} }))
+      .elements.getProperty("panel-1").spec.vizConfig.spec.options.reduceOptions.calcs.toList() == List("lastNotNull")
+  }
+
+  ["prompts: sources render as element references"] {
+    let (p = render((Dashboard) {
+      metadata { name = "t" }
+      spec { title = "t"; prompts { new { text = "why?"; sources { "panel-1" } } } }
+    }).spec.prompts.toList().first)
+      p.text == "why?" && p.sources.toList().first.element.kind == "ElementReference"
+      && p.sources.toList().first.element.name == "panel-1"
+  }
+
+  ["constraints: invalid values are rejected"] {
+    renderError((Dashboard) { metadata { name = "x".repeat(41) }; spec { title = "t" } }) != null
+    renderError(dashboard(grid(new Listing { item(25, 8) })))!!.contains("isBetween(1, 24)")
+    renderError((Dashboard) {
+      metadata { name = "t" }
+      spec { title = "t"; variables { new Dashboard.CustomVariable { name = "not-valid"; query = "a" } } }
+    }) != null
+  }
+
+  ["examples: committed JSON is up to date"] {
+    import("../../../examples/v2/service.pkl").output.text
+      == read("../../../examples/v2/service.json").text
+  }
+}

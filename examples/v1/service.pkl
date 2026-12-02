@@ -1,4 +1,4 @@
-amends "../grafana/Dashboard.pkl"
+amends "../../grafana/v1/Dashboard.pkl"
 
 local prom = new Prometheus { uid = "${datasource}" }
 

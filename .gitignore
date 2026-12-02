@@ -1,0 +1,4 @@
+# pkl project package output
+.out/
+# temporary gh-pages worktree used by scripts/release
+.pages/

@@ -1,0 +1,1612 @@
+/// A Pkl template for Grafana dashboards using dashboard schema v2 ("dynamic dashboards", Grafana 13+).
+///
+/// Renders the dashboard as accepted by Grafana's dashboard HTTP API at
+/// `/apis/dashboard.grafana.app/v2/namespaces/<namespace>/dashboards`: the dashboard in `spec`,
+/// with `apiVersion`, `kind` and `metadata` around it.
+///
+/// Types follow `apps/dashboard/kinds/v2/dashboard_spec.cue` in the Grafana repository, and the
+/// `panelcfg.cue` schemas of the panel plugins.
+///
+/// Usage:
+///
+/// ```
+/// amends "@grafana/v2/Dashboard.pkl"
+///
+/// metadata { name = "my-service" }
+///
+/// spec {
+///   title = "My Service"
+///   layout = new AutoGridLayout {
+///     items {
+///       new TimeSeriesPanel {
+///         title = "Requests"
+///         data {
+///           queries {
+///             new PrometheusQuery {
+///               datasource { name = "prom" }
+///               expr = "sum(rate(http_requests_total[5m]))"
+///             }
+///           }
+///         }
+///       }
+///     }
+///   }
+/// }
+/// ```
+///
+/// Differences from the raw JSON model, all resolved when rendering:
+///
+/// - v2 wraps almost every object as `{"kind": ..., "spec": {...}}`. Here, classes have the
+///   properties of their spec directly, and the renderer adds the wrapping.
+/// - Panels can be placed directly in layouts. Rendering collects them into `spec.elements`, under
+///   [Element.name] or `panel-<id>`, and puts references in the layout. A string in place of a
+///   panel refers to an entry of [Spec.elements] by name.
+/// - Panels without an [Element.id] get a unique one.
+/// - Queries can be given without a [PanelQuery] around them, and get `refId`s `A`, `B`, ...
+/// - [GridItem]s without `x` and `y` are laid out left to right, top to bottom.
+@ModuleInfo { minPklVersion = "0.25.0" }
+open module grafana.v2.Dashboard
+
+fixed apiVersion: String = "dashboard.grafana.app/v2"
+
+fixed kind: String = "Dashboard"
+
+metadata: Metadata
+
+spec: Spec
+
+class Metadata {
+  /// The dashboard's uid.
+  name: String(matches(Regex(#"[a-zA-Z0-9_.\-]{1,40}"#)))
+
+  /// Uid of the folder to put the dashboard in. Rendered as the `grafana.app/folder` annotation.
+  hidden folder: String?
+
+  annotations: Mapping<String, String> = new {
+    when (folder != null) { ["grafana.app/folder"] = folder!! }
+  }
+
+  labels: Mapping<String, String> = new {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dashboard spec
+// ---------------------------------------------------------------------------------------------
+
+class Spec {
+  title: String
+
+  description: String?
+
+  tags: Listing<String>(isDistinct) = new {}
+
+  editable: Boolean = true
+
+  /// Redraw panels at an interval matching their pixel width, so data keeps "moving left".
+  liveNow: Boolean?
+
+  /// Load all panels when the dashboard loads, instead of when they scroll into view.
+  preload: Boolean = false
+
+  /// For dashboards shipped with plugins: the version installed with the plugin.
+  revision: UInt16?
+
+  /// `"Off"`: not shared; `"Crosshair"`: shared crosshair; `"Tooltip"`: shared crosshair and tooltip.
+  cursorSync: "Off" | "Crosshair" | "Tooltip" = "Off"
+
+  timeSettings: TimeSettings = new {}
+
+  links: Listing<DashboardLink> = new {}
+
+  /// Starts out with Grafana's built-in "Annotations & Alerts" query.
+  annotations: Listing<AnnotationQuery> = new { new BuiltInAnnotation {} }
+
+  variables: Listing<Variable> = new {}
+
+  /// Elements referred to by name from the layout. Elements placed directly in the layout are
+  /// added on rendering, so this is only needed to refer to the same element more than once.
+  elements: Mapping<String, Element> = new {}
+
+  layout: Layout = new AutoGridLayout {}
+
+  /// Prompts viewers can run on the dashboard, offered by plugins in the dashboard controls.
+  prompts: Listing<Prompt> = new {}
+
+  /// Dashboard-wide preferences, e.g. `new Dynamic { layout { kind = "AutoGridLayout"; spec {} } }`.
+  preferences: Dynamic?
+}
+
+class TimeSettings {
+  /// `"browser"`, `"utc"`, or an IANA time zone name such as `"Europe/Zurich"`.
+  timezone: String = "browser"
+  from: String = "now-6h"
+  to: String = "now"
+  /// Auto-refresh interval, e.g. `"30s"`. Empty means no auto-refresh.
+  autoRefresh: String = ""
+  /// Choices in the refresh picker. Grafana's default list if unset.
+  autoRefreshIntervals: Listing<String>?
+  quickRanges: Listing<TimeRangeOption>?
+  hideTimepicker: Boolean = false
+  weekStart: ("monday" | "saturday" | "sunday")?
+  /// Month the fiscal year starts on, 0 = January.
+  fiscalYearStartMonth: Int(isBetween(0, 11)) = 0
+  /// Delay "now" by this much, e.g. `"1m"`, to hide incomplete data.
+  nowDelay: String?
+}
+
+class TimeRangeOption {
+  display: String
+  from: String
+  to: String = "now"
+}
+
+class DashboardLink {
+  title: String
+  type: "link" | "dashboards" = "link"
+  /// Target URL, for `type = "link"`.
+  url: String?
+  /// Dashboards with these tags are linked, for `type = "dashboards"`.
+  tags: Listing<String> = new {}
+  icon: String = "external link"
+  tooltip: String = ""
+  asDropdown: Boolean = false
+  targetBlank: Boolean = false
+  includeVars: Boolean = false
+  keepTime: Boolean = false
+  /// Show the link in the dashboard controls menu instead of above the panels.
+  placement: "inControlsMenu"?
+}
+
+/// A prompt viewers can run on a dashboard, row or tab.
+class Prompt {
+  text: String
+  /// Shown instead of the prompt text.
+  title: String?
+  /// Names of the elements to answer from; all panels if empty.
+  sources: Listing<String> = new {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kinds
+// ---------------------------------------------------------------------------------------------
+
+/// An object rendered as `{"kind": [kind], <envelope properties>, "spec": {<other properties>}}`.
+abstract class Kind {
+  hidden kind: String
+
+  /// Properties rendered next to `kind` instead of inside `spec`.
+  hidden envelope: List<String> = List()
+
+  /// Additional spec properties not modelled by the class.
+  hidden extraSpec: Mapping<String, Any> = new {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data sources and queries
+// ---------------------------------------------------------------------------------------------
+
+class DataSourceRef {
+  /// Uid of the data source instance, or a variable such as `"${datasource}"`.
+  name: String?
+}
+
+/// A query for a data source plugin. Subclass for specific data sources, or set [group] and
+/// [extraSpec] for anything not modelled here:
+///
+/// ```
+/// new DataQuery {
+///   group = "grafana-postgresql-datasource"
+///   extraSpec { ["rawSql"] = "select 1"; ["format"] = "table" }
+/// }
+/// ```
+open class DataQuery extends Kind {
+  kind = "DataQuery"
+  envelope = List("group", "version", "labels", "datasource")
+
+  /// Data source plugin id, e.g. `"prometheus"`.
+  group: String
+  version: String = "v0"
+  labels: Mapping<String, String>?
+  /// Defaults to the data source of the panel's other queries in Grafana.
+  datasource: DataSourceRef?
+}
+
+class PrometheusQuery extends DataQuery {
+  group = "prometheus"
+  expr: String
+  legendFormat: String?
+  instant: Boolean?
+  range: Boolean?
+  format: ("time_series" | "table" | "heatmap")?
+  interval: String?
+  intervalFactor: Int?
+  exemplar: Boolean?
+  editorMode: ("code" | "builder")? = "code"
+}
+
+class LokiQuery extends DataQuery {
+  group = "loki"
+  expr: String
+  legendFormat: String?
+  queryType: ("range" | "instant")?
+  maxLines: Int?
+  step: String?
+  editorMode: ("code" | "builder")? = "code"
+}
+
+/// Query for a Prometheus [QueryVariable], e.g. `"label_values(up, job)"`.
+class PrometheusVariableQuery extends DataQuery {
+  group = "prometheus"
+  query: String
+  refId: String = "PrometheusVariableQueryEditor-VariableQuery"
+}
+
+/// A query of a panel. Queries can also be given as [DataQuery]s directly; they are wrapped on
+/// rendering.
+class PanelQuery extends Kind {
+  kind = "PanelQuery"
+  query: DataQuery
+  /// Auto-assigned (`A`, `B`, ...) if unset.
+  refId: String?
+  `hidden`: Boolean = false
+}
+
+class QueryGroup extends Kind {
+  kind = "QueryGroup"
+  queries: Listing<PanelQuery | DataQuery> = new {}
+  transformations: Listing<Transformation> = new {}
+  queryOptions: QueryOptions = new {}
+}
+
+class QueryOptions {
+  /// Overrides the dashboard time range, e.g. `"1h"`.
+  timeFrom: String?
+  timeTo: String?
+  /// Shifts the time range, e.g. `"1d"`.
+  timeShift: String?
+  timeCompare: String?
+  hideTimeOverride: Boolean?
+  maxDataPoints: Int?
+  /// Lower limit for the query interval, e.g. `"1m"`.
+  interval: String?
+  queryCachingTTL: Int?
+  cacheTimeout: String?
+}
+
+class Transformation extends Kind {
+  kind = "Transformation"
+  envelope = List("group")
+
+  /// Transformation id, e.g. `"merge"`, `"organize"`, `"reduce"`, `"calculateField"`.
+  group: String
+  options: Dynamic = new {}
+  refId: String?
+  disabled: Boolean?
+  /// Only apply to frames matching this.
+  filter: MatcherConfig?
+  topic: ("series" | "annotations" | "alertStates")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Elements (panels)
+// ---------------------------------------------------------------------------------------------
+
+/// Something that can be placed in a layout: a [Panel] or a [LibraryPanel].
+abstract class Element extends Kind {
+  /// Name of this element in `spec.elements`. Defaults to `panel-<id>`. Not rendered.
+  hidden name: String?
+
+  /// Auto-assigned if unset.
+  id: Int?
+
+  title: String = ""
+}
+
+class LibraryPanel extends Element {
+  kind = "LibraryPanel"
+  libraryPanel: LibraryPanelRef
+}
+
+class LibraryPanelRef {
+  name: String
+  uid: String
+}
+
+/// Base class of all visualization panels.
+///
+/// The visualization is configured with [type], [options] and [fieldConfig], which are rendered
+/// as the panel's `vizConfig`.
+abstract class Panel extends Element {
+  kind = "Panel"
+
+  description: String?
+  /// Shown below the title.
+  subtitle: String?
+  links: Listing<DataLink> = new {}
+  data: QueryGroup = new {}
+  transparent: Boolean?
+
+  /// Plugin id of the visualization, e.g. `"timeseries"`.
+  hidden type: String
+  hidden pluginVersion: String = ""
+  hidden options: Dynamic | Typed = new Dynamic {}
+  hidden fieldConfig: FieldConfigSource = new {}
+
+  vizConfig: VizConfig = new {
+    group = outer.type
+    version = outer.pluginVersion
+    options = outer.options
+    fieldConfig = outer.fieldConfig
+  }
+}
+
+class VizConfig extends Kind {
+  kind = "VizConfig"
+  envelope = List("group", "version")
+  /// Plugin id.
+  group: String
+  version: String
+  options: Dynamic | Typed
+  fieldConfig: FieldConfigSource
+}
+
+/// Any panel type not modelled by a dedicated class. Options are untyped.
+class GenericPanel extends Panel {
+  hidden options: Dynamic = new {}
+}
+
+class TimeSeriesPanel extends Panel {
+  type = "timeseries"
+  hidden options: TimeSeriesOptions = new {}
+  hidden fieldConfig: GraphFieldConfigSource = new {}
+}
+
+class StatPanel extends Panel {
+  type = "stat"
+  hidden options: StatOptions = new {}
+}
+
+class GaugePanel extends Panel {
+  type = "gauge"
+  hidden options: GaugeOptions = new {}
+}
+
+class BarGaugePanel extends Panel {
+  type = "bargauge"
+  hidden options: BarGaugeOptions = new {}
+}
+
+class TablePanel extends Panel {
+  type = "table"
+  hidden options: TableOptions = new {}
+  hidden fieldConfig: TableFieldConfigSource = new {}
+}
+
+class TextPanel extends Panel {
+  type = "text"
+  hidden options: TextOptions = new {}
+}
+
+class PieChartPanel extends Panel {
+  type = "piechart"
+  hidden options: PieChartOptions = new {}
+}
+
+class LogsPanel extends Panel {
+  type = "logs"
+  hidden options: LogsOptions = new {}
+}
+
+class BarChartPanel extends Panel {
+  type = "barchart"
+  hidden options: BarChartOptions = new {}
+  hidden fieldConfig: BarChartFieldConfigSource = new {}
+}
+
+class StateTimelinePanel extends Panel {
+  type = "state-timeline"
+  hidden options: StateTimelineOptions = new {}
+  hidden fieldConfig: StateTimelineFieldConfigSource = new {}
+}
+
+class HeatmapPanel extends Panel {
+  type = "heatmap"
+  hidden options: HeatmapOptions = new {}
+  hidden fieldConfig: HeatmapFieldConfigSource = new {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Field config
+// ---------------------------------------------------------------------------------------------
+
+open class FieldConfigSource {
+  defaults: FieldConfig = new {}
+  overrides: Listing<FieldOverride> = new {}
+}
+
+open class FieldConfig {
+  /// Unit id, e.g. `"short"`, `"percent"`, `"percentunit"`, `"bytes"`, `"s"`, `"ms"`, `"reqps"`.
+  unit: String?
+  decimals: Int(isBetween(0, 20))?
+  min: Number?
+  max: Number?
+  /// Calculate min and max per field instead of across all fields.
+  fieldMinMax: Boolean?
+  displayName: String?
+  displayNameFromDS: String?
+  description: String?
+  noValue: String?
+  filterable: Boolean?
+  path: String?
+  writeable: Boolean?
+  nullValueMode: ("null" | "connected" | "null as zero")?
+  /// Not rendered unless [FieldColor.mode] is set, so the panel's default applies.
+  color: FieldColor = new {}
+  /// Not rendered unless it has steps, so the panel's default applies.
+  thresholds: Thresholds = new {}
+  mappings: Listing<ValueMapping> = new {}
+  links: Listing<DataLink> = new {}
+  /// Actions triggered from the visualization, e.g. HTTP requests.
+  actions: Listing<Dynamic> = new {}
+  /// Maps field config property ids (`"unit"`, `"custom.lineWidth"`, ...) to variable
+  /// expressions resolved when rendering.
+  varMappings: Mapping<String, String>?
+  /// Panel-specific field config; typed for panels that have a dedicated class.
+  custom: (Dynamic | Typed)?
+}
+
+class FieldColor {
+  mode: ColorMode?
+  /// Color for `"fixed"` and `"shades"` modes, and the start color of `"gradient"`.
+  fixedColor: String?
+  /// End color of the `"gradient"` mode.
+  gradientColorTo: String?
+  seriesBy: ("min" | "max" | "last")?
+}
+
+typealias ColorMode =
+  "thresholds" | "palette-classic" | "palette-classic-by-name" | "palette-colorblind"
+  | "palette-categorical-next" | "palette-categorical-next-2" | "palette-categorical-next-3"
+  | "continuous-viridis" | "continuous-magma" | "continuous-plasma" | "continuous-inferno"
+  | "continuous-cividis" | "continuous-GrYlRd" | "continuous-RdYlGr" | "continuous-BlYlRd"
+  | "continuous-YlRd" | "continuous-BlPu" | "continuous-YlBl" | "continuous-blues"
+  | "continuous-reds" | "continuous-greens" | "continuous-purples" | "fixed" | "shades"
+  | "gradient"
+
+/// Thresholds. Unless the first of [steps] has no value, a base step with [baseColor] is
+/// prepended on rendering, so usually only the actual thresholds need to be listed:
+///
+/// ```
+/// thresholds {
+///   steps {
+///     new { color = "orange"; value = 70 }
+///     new { color = "red"; value = 90 }
+///   }
+/// }
+/// ```
+class Thresholds {
+  mode: ("absolute" | "percentage") = "absolute"
+  /// Color of the base step. Not rendered as such.
+  hidden baseColor: String = "green"
+  steps: Listing<ThresholdStep> = new {}
+}
+
+class ThresholdStep {
+  /// Color name (`"green"`, `"red"`, `"semi-dark-orange"`, ...) or hex/rgba value.
+  color: String
+  value: Number?
+  /// Variable expression, e.g. `"$limit"`; [value] is used if it doesn't resolve to a number.
+  valueExpr: String?
+}
+
+class FieldOverride {
+  matcher: MatcherConfig
+  properties: Listing<OverrideProperty> = new {}
+}
+
+open class MatcherConfig {
+  /// e.g. `"byName"`, `"byRegexp"`, `"byType"`, `"byFrameRefID"`, `"byValue"`.
+  id: String
+  options: Any
+  /// Limits the matcher to fields of this kind; `"series"` if unset.
+  scope: ("series" | "nested" | "annotation" | "exemplar")?
+}
+
+class ByName extends MatcherConfig {
+  id = "byName"
+  options: String
+}
+
+class ByRegexp extends MatcherConfig {
+  id = "byRegexp"
+  options: String
+}
+
+class ByType extends MatcherConfig {
+  id = "byType"
+  options: "number" | "string" | "time" | "boolean" | "other"
+}
+
+class ByQuery extends MatcherConfig {
+  id = "byFrameRefID"
+  options: String
+}
+
+/// A field config property to override, e.g. `new { id = "unit"; value = "bytes" }`.
+class OverrideProperty {
+  id: String
+  value: Any
+}
+
+class GraphFieldConfigSource extends FieldConfigSource {
+  defaults: GraphFieldDefaults = new {}
+}
+
+class GraphFieldDefaults extends FieldConfig {
+  custom: GraphFieldConfig = new {}
+}
+
+class TableFieldConfigSource extends FieldConfigSource {
+  defaults: TableFieldDefaults = new {}
+}
+
+class TableFieldDefaults extends FieldConfig {
+  custom: TableFieldConfig = new {}
+}
+
+class BarChartFieldConfigSource extends FieldConfigSource {
+  defaults: BarChartFieldDefaults = new {}
+}
+
+class BarChartFieldDefaults extends FieldConfig {
+  custom: BarChartFieldConfig = new {}
+}
+
+class StateTimelineFieldConfigSource extends FieldConfigSource {
+  defaults: StateTimelineFieldDefaults = new {}
+}
+
+class StateTimelineFieldDefaults extends FieldConfig {
+  custom: StateTimelineFieldConfig = new {}
+}
+
+class HeatmapFieldConfigSource extends FieldConfigSource {
+  defaults: HeatmapFieldDefaults = new {}
+}
+
+class HeatmapFieldDefaults extends FieldConfig {
+  custom: HeatmapFieldConfig = new {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panel options
+// ---------------------------------------------------------------------------------------------
+// Options and custom field config of the panel plugins. Types follow the `panelcfg.cue` schema
+// of each panel plugin in the Grafana repository.
+
+// --- time series -----------------------------------------------------------------------------
+
+class TimeSeriesOptions {
+  legend: LegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+  timezone: Listing<String>?
+  annotations: VizAnnotations?
+}
+
+/// Axis settings shared by graph-like panels (`common.AxisConfig` upstream).
+open class AxisConfig {
+  axisPlacement: AxisPlacement?
+  axisColorMode: ("text" | "series")?
+  axisLabel: String?
+  axisWidth: Number?
+  axisSoftMin: Number?
+  axisSoftMax: Number?
+  axisGridShow: Boolean?
+  scaleDistribution: ScaleDistribution?
+  axisCenteredZero: Boolean?
+  axisBorderShow: Boolean?
+}
+
+typealias AxisPlacement = "auto" | "top" | "right" | "bottom" | "left" | "hidden"
+
+/// [AxisConfig] plus the ability to hide series (`AxisConfig & HideableFieldConfig` upstream).
+open class AxisFieldConfig extends AxisConfig {
+  hideFrom: HideFrom?
+}
+
+/// Field config for the `timeseries` panel (`common.GraphFieldConfig` upstream).
+class GraphFieldConfig extends AxisFieldConfig {
+  drawStyle: ("line" | "bars" | "points")?
+  // line
+  lineColor: String?
+  lineWidth: Number(isBetween(0, 10))?
+  lineInterpolation: ("linear" | "smooth" | "stepBefore" | "stepAfter")?
+  lineStyle: LineStyle?
+  /// `true`, `false`, or a threshold in milliseconds below which gaps are connected.
+  spanNulls: (Boolean | Number)?
+  insertNulls: (Boolean | Number)?
+  // fill
+  fillColor: String?
+  fillOpacity: Number(isBetween(0, 100))?
+  /// Display name of a series to fill the area down to.
+  fillBelowTo: String?
+  gradientMode: GradientMode?
+  // points
+  showPoints: VisibilityMode?
+  pointSize: Number?
+  pointColor: String?
+  pointSymbol: String?
+  // bars
+  /// `-1`: before, `0`: center, `1`: after.
+  barAlignment: Int(isBetween(-1, 1))?
+  barWidthFactor: Number?
+  barMaxWidth: Number?
+
+  stacking: Stacking?
+  thresholdsStyle: ThresholdsStyle?
+  transform: ("constant" | "negative-Y")?
+  showValues: Boolean?
+}
+
+typealias VisibilityMode = "auto" | "never" | "always"
+
+typealias GradientMode = "none" | "opacity" | "hue" | "scheme"
+
+class LineStyle {
+  fill: ("solid" | "dash" | "dot" | "square" | "accessible") = "solid"
+  dash: Listing<Number>?
+}
+
+/// Annotation display settings for graph-like panels.
+class VizAnnotations {
+  /// Breaks out each annotation frame into multiple lanes on the x-axis.
+  multiLane: Boolean?
+  /// Any value > 0 enables clustering.
+  clustering: Number?
+  lines: Dynamic?
+  regions: Dynamic?
+}
+
+class Stacking {
+  mode: ("none" | "normal" | "percent") = "normal"
+  group: String = "A"
+}
+
+class ScaleDistribution {
+  type: ("linear" | "log" | "ordinal" | "symlog") = "linear"
+  log: Int(this == 2 || this == 10)?
+  linearThreshold: Number?
+}
+
+class ThresholdsStyle {
+  mode: ("off" | "line" | "area" | "line+area" | "dashed" | "dashed+area" | "series") = "off"
+}
+
+class HideFrom {
+  legend: Boolean = false
+  tooltip: Boolean = false
+  viz: Boolean = false
+}
+
+// --- stat / gauge / bar gauge ----------------------------------------------------------------
+
+class StatOptions extends SingleStatOptions {
+  textMode: ("auto" | "value" | "value_and_name" | "name" | "none")?
+  colorMode: ("value" | "background" | "background_solid" | "none")?
+  graphMode: ("none" | "area")?
+  justifyMode: ("auto" | "center")?
+  wideLayout: Boolean?
+  showPercentChange: Boolean?
+  percentChangeColorMode: ("standard" | "inverted" | "same_as_value")?
+}
+
+class GaugeOptions extends SingleStatOptions {
+  showThresholdLabels: Boolean?
+  showThresholdMarkers: Boolean?
+  sizing: ("auto" | "manual")?
+  minVizWidth: Int?
+  minVizHeight: Int?
+}
+
+class BarGaugeOptions extends SingleStatOptions {
+  displayMode: ("basic" | "lcd" | "gradient")?
+  valueMode: ("color" | "text" | "hidden")?
+  namePlacement: ("auto" | "top" | "left" | "hidden")?
+  showUnfilled: Boolean?
+  sizing: ("auto" | "manual")?
+  minVizWidth: Int?
+  minVizHeight: Int?
+  maxVizHeight: Int?
+}
+
+abstract class SingleStatOptions {
+  reduceOptions: ReduceOptions = new {}
+  orientation: ("auto" | "horizontal" | "vertical")?
+  text: TextSize?
+}
+
+class ReduceOptions {
+  /// `true` shows every value instead of reducing each series to one.
+  values: Boolean = false
+  /// Calculations to reduce each series with. Rendered as `["lastNotNull"]` if empty.
+  calcs: Listing<Reducer> = new {}
+  /// Regex or special value selecting which fields to show; `""` means numeric fields.
+  fields: String = ""
+  limit: Int?
+}
+
+class TextSize {
+  titleSize: Number?
+  valueSize: Number?
+  percentSize: Number?
+}
+
+// --- table -----------------------------------------------------------------------------------
+
+class TableOptions {
+  showHeader: Boolean = true
+  cellHeight: ("sm" | "md" | "lg")?
+  frameIndex: Int?
+  showTypeIcons: Boolean?
+  sortBy: Listing<TableSortBy>?
+  footer: TableFooter?
+}
+
+class TableSortBy {
+  displayName: String
+  desc: Boolean = false
+}
+
+class TableFooter {
+  show: Boolean = true
+  reducer: Listing<Reducer>(!isEmpty)
+  fields: Listing<String>?
+  countRows: Boolean?
+  enablePagination: Boolean?
+}
+
+class TableFieldConfig {
+  align: ("auto" | "left" | "right" | "center")?
+  width: Int?
+  minWidth: Int?
+  `hidden`: Boolean?
+  filterable: Boolean?
+  inspect: Boolean?
+  hideHeader: Boolean?
+  wrapText: Boolean?
+  /// e.g. `new Dynamic { type = "color-background"; mode = "gradient" }`.
+  cellOptions: Dynamic?
+}
+
+// --- text ------------------------------------------------------------------------------------
+
+class TextOptions {
+  mode: ("markdown" | "html" | "code") = "markdown"
+  content: String = ""
+  code: CodeOptions?
+}
+
+class CodeOptions {
+  language: String = "plaintext"
+  showLineNumbers: Boolean = false
+  showMiniMap: Boolean = false
+}
+
+// --- pie chart -------------------------------------------------------------------------------
+
+class PieChartOptions {
+  reduceOptions: ReduceOptions = new {}
+  pieType: ("pie" | "donut") = "pie"
+  displayLabels: Listing<"name" | "value" | "percent"> = new {}
+  legend: PieChartLegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+}
+
+class PieChartLegendOptions extends LegendOptions {
+  values: Listing<"value" | "percent"> = new {}
+}
+
+// --- logs ------------------------------------------------------------------------------------
+
+class LogsOptions {
+  showTime: Boolean?
+  showLabels: Boolean?
+  showCommonLabels: Boolean?
+  wrapLogMessage: Boolean?
+  prettifyLogMessage: Boolean?
+  enableLogDetails: Boolean?
+  enableInfiniteScrolling: Boolean?
+  dedupStrategy: ("none" | "exact" | "numbers" | "signature")?
+  sortOrder: ("Descending" | "Ascending")?
+}
+
+// --- bar chart -------------------------------------------------------------------------------
+// Types follow `public/app/plugins/panel/barchart/panelcfg.cue` in the Grafana repository.
+
+class BarChartOptions {
+  legend: LegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+  text: TextSize?
+  /// Field to use for the x axis; defaults to the first string or time field.
+  xField: String?
+  /// Sibling field whose color is used to color each bar.
+  colorByField: String?
+  orientation: ("auto" | "vertical" | "horizontal") = "auto"
+  barRadius: Number(isBetween(0, 0.5))?
+  xTickLabelRotation: Int(isBetween(-90, 90)) = 0
+  /// Maximum label length before truncation.
+  xTickLabelMaxLength: Int(this >= 0)?
+  /// Spacing between x axis labels; negative values skip backwards.
+  xTickLabelSpacing: Int?
+  stacking: ("none" | "normal" | "percent") = "none"
+  showValue: VisibilityMode = "auto"
+  /// Bar width, from 0 (min) to 1 (max).
+  barWidth: Number(isBetween(0, 1)) = 0.97
+  /// Group width, from 0 (min) to 1 (max).
+  groupWidth: Number(isBetween(0, 1)) = 0.7
+  /// Highlights the entire bar area and shows the tooltip when hovering it.
+  fullHighlight: Boolean = false
+}
+
+class BarChartFieldConfig extends AxisFieldConfig {
+  lineWidth: Int(isBetween(0, 10))?
+  fillOpacity: Int(isBetween(0, 100))?
+  gradientMode: GradientMode?
+  thresholdsStyle: ThresholdsStyle?
+}
+
+// --- state timeline --------------------------------------------------------------------------
+// Types follow `public/app/plugins/panel/state-timeline/panelcfg.cue` in the Grafana repository.
+
+class StateTimelineOptions {
+  legend: LegendOptions = new {}
+  tooltip: TooltipOptions = new {}
+  timezone: Listing<String>?
+  annotations: VizAnnotations?
+  showValue: VisibilityMode = "auto"
+  /// Row height as a fraction of the available space.
+  rowHeight: Number(this <= 1) = 0.9
+  /// Merge equal consecutive values.
+  mergeValues: Boolean?
+  alignValue: ("left" | "center" | "right")?
+  /// Rows per page; `0` disables pagination.
+  perPage: Number(this >= 0)?
+}
+
+class StateTimelineFieldConfig extends AxisFieldConfig {
+  lineWidth: Int(isBetween(0, 10))?
+  fillOpacity: Int(isBetween(0, 100))?
+}
+
+// --- heatmap ---------------------------------------------------------------------------------
+// Types follow `public/app/plugins/panel/heatmap/panelcfg.cue` and
+// `packages/grafana-schema/src/common/heatmap.cue` in the Grafana repository.
+
+class HeatmapFieldConfig {
+  hideFrom: HideFrom?
+  scaleDistribution: ScaleDistribution?
+}
+
+class HeatmapOptions {
+  annotations: VizAnnotations?
+  /// Calculate buckets from the data. Leave `false` for data that is already bucketed, such as
+  /// Prometheus histograms queried with `format = "heatmap"`.
+  calculate: Boolean = false
+  /// Bucketing, used when [calculate] is `true`.
+  calculation: HeatmapCalculation?
+  color: HeatmapColor = new {}
+  /// Hides cells whose value is within this range (by default, cells that are ~0).
+  filterValues: HeatmapFilterValues?
+  /// How to read pre-bucketed data, used when [calculate] is `false`.
+  rowsFrame: HeatmapRowsFrame?
+  showValue: VisibilityMode = "auto"
+  cellGap: Int(isBetween(0, 25))?
+  cellRadius: Number?
+  cellValues: HeatmapCellValues?
+  yAxis: HeatmapYAxis = new {}
+  legend: HeatmapLegend = new {}
+  tooltip: HeatmapTooltip = new {}
+  exemplars: HeatmapExemplars = new {}
+  selectionMode: ("x" | "y" | "xy")?
+}
+
+class HeatmapCalculation {
+  xBuckets: HeatmapBuckets?
+  yBuckets: HeatmapBuckets?
+}
+
+class HeatmapBuckets {
+  /// `"size"`: [value] is the bucket size; `"count"`: [value] is the number of buckets.
+  mode: ("size" | "count")?
+  value: String?
+  scale: ScaleDistribution?
+}
+
+class HeatmapColor {
+  mode: ("opacity" | "scheme")?
+  /// Color scheme, e.g. `"Oranges"`, `"Spectral"`, `"RdYlGn"`, `"Viridis"`.
+  scheme: String = "Oranges"
+  /// Color to use in `"opacity"` mode.
+  fill: String = "dark-orange"
+  scale: ("linear" | "exponential")?
+  /// Exponent for the `"exponential"` scale.
+  exponent: Number = 0.5
+  steps: Int(isBetween(2, 128)) = 64
+  reverse: Boolean = false
+  min: Number?
+  max: Number?
+}
+
+class HeatmapFilterValues {
+  /// Hide cells with values less than or equal to this.
+  le: Number?
+  /// Hide cells with values greater than or equal to this.
+  ge: Number?
+}
+
+class HeatmapRowsFrame {
+  /// Name of the cell value.
+  value: String?
+  /// Whether bucket bounds are upper (`"le"`) or lower (`"ge"`) bounds.
+  layout: ("le" | "ge" | "unknown" | "auto")?
+  yBucketScale: ScaleDistribution?
+}
+
+class HeatmapCellValues {
+  unit: String?
+  decimals: Number?
+}
+
+class HeatmapYAxis extends AxisConfig {
+  unit: String?
+  reverse: Boolean?
+  decimals: Number?
+  min: Number?
+  max: Number?
+}
+
+class HeatmapLegend {
+  show: Boolean = true
+  placement: ("bottom" | "right")?
+  width: (Number | String)?
+}
+
+class HeatmapTooltip {
+  mode: ("single" | "multi" | "none") = "single"
+  maxWidth: Number?
+  maxHeight: Number?
+  /// Shows a histogram of the y-axis values in the tooltip.
+  yHistogram: Boolean = false
+  /// Shows the color scale in the tooltip header.
+  showColorScale: Boolean = false
+}
+
+class HeatmapExemplars {
+  color: String = "rgba(255,0,255,0.7)"
+}
+
+// --- shared options --------------------------------------------------------------------------
+
+open class LegendOptions {
+  showLegend: Boolean = true
+  displayMode: ("list" | "table" | "hidden") = "list"
+  placement: ("bottom" | "right") = "bottom"
+  overflow: ("ellipsis" | "wrap")?
+  calcs: Listing<Reducer> = new {}
+  width: (Number | String)?
+  limit: Number?
+  sortBy: String?
+  sortDesc: Boolean?
+  asTable: Boolean?
+  isVisible: Boolean?
+}
+
+class TooltipOptions {
+  mode: ("single" | "multi" | "none") = "single"
+  sort: ("none" | "asc" | "desc") = "none"
+  maxWidth: Int?
+  maxHeight: Int?
+  hideZeros: Boolean?
+}
+
+/// A reducer (calculation) id.
+typealias Reducer =
+  "lastNotNull" | "last" | "firstNotNull" | "first" | "min" | "max" | "mean" | "median" | "sum"
+  | "count" | "range" | "delta" | "step" | "diff" | "diffperc" | "logmin" | "allIsZero"
+  | "allIsNull" | "changeCount" | "distinctCount" | "allValues" | "uniqueValues" | "variance"
+  | "stdDev" | Percentile
+
+/// A percentile reducer, `p1` through `p99`.
+typealias Percentile = String(matches(Regex(#"p[1-9][0-9]?"#)))
+
+// --- links and value mappings ----------------------------------------------------------------
+class DataLink {
+  title: String
+  url: String
+  targetBlank: Boolean?
+}
+
+abstract class ValueMapping {
+  type: "value" | "range" | "regex" | "special"
+}
+
+/// Maps exact values, e.g. `options { ["1"] { text = "Up"; color = "green" } }`.
+class ValueMap extends ValueMapping {
+  type = "value"
+  options: Mapping<String, MappingResult> = new {}
+}
+
+class RangeMap extends ValueMapping {
+  type = "range"
+  options: RangeMapOptions
+}
+
+class RangeMapOptions {
+  from: Number?
+  to: Number?
+  result: MappingResult
+}
+
+class RegexMap extends ValueMapping {
+  type = "regex"
+  options: RegexMapOptions
+}
+
+class RegexMapOptions {
+  pattern: String
+  result: MappingResult
+}
+
+class SpecialValueMap extends ValueMapping {
+  type = "special"
+  options: SpecialValueMapOptions
+}
+
+class SpecialValueMapOptions {
+  match: "true" | "false" | "null" | "nan" | "null+nan" | "empty"
+  result: MappingResult
+}
+
+class MappingResult {
+  text: String?
+  color: String?
+  icon: String?
+  index: Int?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layouts
+// ---------------------------------------------------------------------------------------------
+
+/// How elements are arranged: [GridLayout], [AutoGridLayout], [RowsLayout] or [TabsLayout].
+abstract class Layout extends Kind {}
+
+/// Elements at explicit positions on a 24-column grid.
+class GridLayout extends Layout {
+  kind = "GridLayout"
+  /// Elements, or names of entries of [Spec.elements], given directly are placed as a 12x8 [GridItem].
+  items: Listing<GridItem | Element | String> = new {}
+}
+
+class GridItem extends Kind {
+  kind = "GridLayoutItem"
+  /// Computed together with [y] if unset, by flowing left to right, top to bottom.
+  x: Int(isBetween(0, 23))?
+  y: UInt?
+  width: Int(isBetween(1, 24)) = 12
+  /// In grid units of about 30px.
+  height: Int(isPositive) = 8
+  /// An element, or the name of an entry of [Spec.elements].
+  element: Element | String | ElementReference
+  /// Repeat for each value of a variable; supports [Repeat.direction] and [Repeat.maxPerRow].
+  repeat: Repeat?
+}
+
+/// Elements in a grid of equally sized cells that adapts to the screen width.
+class AutoGridLayout extends Layout {
+  kind = "AutoGridLayout"
+  maxColumnCount: Number?
+  columnWidthMode: "narrow" | "standard" | "wide" | "custom" = "standard"
+  /// For `columnWidthMode = "custom"`.
+  columnWidth: Number?
+  rowHeightMode: "short" | "standard" | "tall" | "custom" = "standard"
+  /// For `rowHeightMode = "custom"`.
+  rowHeight: Number?
+  minHeightMode: ("none" | "short" | "standard" | "tall" | "custom")?
+  minHeight: Number?
+  maxHeightMode: ("unlimited" | "short" | "standard" | "tall" | "custom")?
+  maxHeight: Number?
+  matchRowHeights: Boolean?
+  fillScreen: Boolean?
+  fitContent: Boolean?
+  /// Elements, or names of entries of [Spec.elements], given directly are placed as an
+  /// [AutoGridItem] with default settings.
+  items: Listing<AutoGridItem | Element | String> = new {}
+}
+
+class AutoGridItem extends Kind {
+  kind = "AutoGridLayoutItem"
+  /// An element, or the name of an entry of [Spec.elements].
+  element: Element | String | ElementReference
+  repeat: Repeat?
+  conditionalRendering: ConditionalRendering?
+  fitContent: Boolean?
+}
+
+/// Collapsible rows, each with a layout of its own.
+class RowsLayout extends Layout {
+  kind = "RowsLayout"
+  rows: Listing<Row> = new {}
+}
+
+class Row extends Kind {
+  kind = "RowsLayoutRow"
+  title: String?
+  collapse: Boolean?
+  hideHeader: Boolean?
+  fillScreen: Boolean?
+  conditionalRendering: ConditionalRendering?
+  repeat: Repeat?
+  layout: Layout = new AutoGridLayout {}
+  /// Variables that only apply to this row.
+  variables: Listing<Variable> = new {}
+  annotations: Listing<AnnotationQuery> = new {}
+  prompts: Listing<Prompt> = new {}
+}
+
+/// Tabs, each with a layout of its own.
+class TabsLayout extends Layout {
+  kind = "TabsLayout"
+  tabs: Listing<Tab> = new {}
+}
+
+class Tab extends Kind {
+  kind = "TabsLayoutTab"
+  title: String?
+  conditionalRendering: ConditionalRendering?
+  repeat: Repeat?
+  layout: Layout = new AutoGridLayout {}
+  /// Variables that only apply to this tab.
+  variables: Listing<Variable> = new {}
+  annotations: Listing<AnnotationQuery> = new {}
+  prompts: Listing<Prompt> = new {}
+}
+
+/// Repeat a layout item, row or tab for each value of a variable.
+class Repeat {
+  mode: "variable" = "variable"
+  /// Name of the variable.
+  value: String
+  /// Grid items only.
+  direction: ("h" | "v")?
+  /// Grid items only.
+  maxPerRow: Int?
+}
+
+/// Reference to an entry of `spec.elements`. Created on rendering.
+class ElementReference {
+  fixed kind: String = "ElementReference"
+  name: String
+}
+
+// --- conditional rendering -------------------------------------------------------------------
+
+/// Shows or hides an item, row or tab depending on [conditions].
+class ConditionalRendering extends Kind {
+  kind = "ConditionalRenderingGroup"
+  visibility: "show" | "hide" = "show"
+  /// Whether all (`"and"`) or any (`"or"`) of the conditions must hold.
+  condition: "and" | "or" = "and"
+  items: Listing<RenderCondition> = new {}
+}
+
+abstract class RenderCondition extends Kind {}
+
+class VariableCondition extends RenderCondition {
+  kind = "ConditionalRenderingVariable"
+  /// Name of the variable.
+  variable: String
+  operator: "equals" | "notEquals" | "matches" | "notMatches" = "equals"
+  value: String
+}
+
+/// Holds when the element's queries return data ([value] `true`) or don't (`false`).
+class DataCondition extends RenderCondition {
+  kind = "ConditionalRenderingData"
+  value: Boolean = true
+}
+
+/// Holds when the time range is at most [value], e.g. `"7d"`.
+class TimeRangeSizeCondition extends RenderCondition {
+  kind = "ConditionalRenderingTimeRangeSize"
+  value: String
+}
+
+// ---------------------------------------------------------------------------------------------
+// Annotations
+// ---------------------------------------------------------------------------------------------
+
+open class AnnotationQuery extends Kind {
+  kind = "AnnotationQuery"
+  name: String
+  query: DataQuery
+  enable: Boolean = true
+  hide: Boolean = false
+  iconColor: String = "red"
+  builtIn: Boolean?
+  filter: AnnotationPanelFilter?
+  placement: "inControlsMenu"?
+  /// How to map data frame fields to annotation event fields, by event field name.
+  mappings: Mapping<String, AnnotationFieldMapping>?
+  legacyOptions: Dynamic?
+}
+
+class BuiltInAnnotation extends AnnotationQuery {
+  name = "Annotations & Alerts"
+  builtIn = true
+  hide = true
+  iconColor = "rgba(0, 211, 255, 1)"
+  query = new DataQuery {
+    group = "grafana"
+    datasource { name = "-- Grafana --" }
+  }
+  legacyOptions = new Dynamic { type = "dashboard" }
+}
+
+class AnnotationPanelFilter {
+  exclude: Boolean = false
+  ids: Listing<Int> = new {}
+}
+
+class AnnotationFieldMapping {
+  /// `"field"`: value of the field named [value]; `"text"`: [value] itself; `"skip"`: leave out.
+  source: ("field" | "text" | "skip")?
+  value: String?
+  regex: String?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Variables
+// ---------------------------------------------------------------------------------------------
+
+abstract class Variable extends Kind {
+  /// Name used to reference the variable, as in `$name` or `${name}`.
+  name: String(matches(Regex(#"[a-zA-Z_][a-zA-Z0-9_]*"#)))
+  label: String?
+  description: String?
+  /// `"inControlsMenu"` shows the variable in the dashboard controls menu.
+  hide: "dontHide" | "hideLabel" | "hideVariable" | "inControlsMenu" = "dontHide"
+  skipUrlSync: Boolean = false
+}
+
+/// Variable whose values are picked from a list.
+abstract class SelectableVariable extends Variable {
+  current: VariableOption = new { text = ""; value = "" }
+  options: Listing<VariableOption> = new {}
+  multi: Boolean = false
+  includeAll: Boolean = false
+  /// Custom value for the "All" option, e.g. `".*"`.
+  allValue: String?
+  allowCustomValue: Boolean = true
+}
+
+class VariableOption {
+  text: String | Listing<String>
+  value: String | Listing<String>
+  selected: Boolean?
+  properties: Mapping<String, String>?
+}
+
+typealias VariableRefresh = "never" | "onDashboardLoad" | "onTimeRangeChanged"
+
+typealias VariableSort =
+  "disabled" | "alphabeticalAsc" | "alphabeticalDesc" | "numericalAsc" | "numericalDesc"
+  | "alphabeticalCaseInsensitiveAsc" | "alphabeticalCaseInsensitiveDesc" | "naturalAsc"
+  | "naturalDesc"
+
+/// Values come from a data source query.
+class QueryVariable extends SelectableVariable {
+  kind = "QueryVariable"
+  query: DataQuery
+  definition: String? = if (query is PrometheusVariableQuery) query.query else null
+  refresh: VariableRefresh = "onDashboardLoad"
+  regex: String = ""
+  regexApplyTo: ("value" | "text")?
+  sort: VariableSort = "disabled"
+  placeholder: String?
+  staticOptions: Listing<VariableOption>?
+  staticOptionsOrder: ("before" | "after" | "sorted")?
+}
+
+/// Values from a list, e.g. `"prod,staging,dev"` or `"Prod : prod, Dev : dev"`.
+class CustomVariable extends SelectableVariable {
+  kind = "CustomVariable"
+  query: String
+  valuesFormat: ("csv" | "json")?
+}
+
+/// Selects a data source instance of a given plugin.
+class DatasourceVariable extends SelectableVariable {
+  kind = "DatasourceVariable"
+  /// Data source plugin id, e.g. `"prometheus"`.
+  pluginId: String
+  refresh: VariableRefresh = "onDashboardLoad"
+  regex: String = ""
+}
+
+/// Time interval choices, e.g. `"1m,5m,10m,30m,1h"`.
+class IntervalVariable extends Variable {
+  kind = "IntervalVariable"
+  query: String
+  current: VariableOption = new { text = ""; value = "" }
+  options: Listing<VariableOption> = new {}
+  auto: Boolean = false
+  auto_count: Int = 30
+  auto_min: String = "10s"
+  fixed refresh: String = "onTimeRangeChanged"
+}
+
+class TextVariable extends Variable {
+  kind = "TextVariable"
+  query: String = ""
+  current: VariableOption = new { text = ""; value = "" }
+}
+
+class ConstantVariable extends Variable {
+  kind = "ConstantVariable"
+  hide = "hideVariable"
+  query: String
+  current: VariableOption = new { text = ""; value = "" }
+}
+
+/// An on/off toggle.
+class SwitchVariable extends Variable {
+  kind = "SwitchVariable"
+  current: String = "false"
+  enabledValue: String = "true"
+  disabledValue: String = "false"
+}
+
+/// Lets viewers pick labels to group queries by.
+class GroupByVariable extends Variable {
+  kind = "GroupByVariable"
+  envelope = List("group", "labels", "datasource")
+  /// Data source plugin id, e.g. `"prometheus"`.
+  group: String
+  labels: Mapping<String, String>?
+  datasource: DataSourceRef?
+  current: VariableOption = new { text = ""; value = "" }
+  defaultValue: VariableOption?
+  options: Listing<VariableOption> = new {}
+  multi: Boolean = false
+}
+
+/// Key/value filters added to all queries of a data source.
+class AdhocVariable extends Variable {
+  kind = "AdhocVariable"
+  envelope = List("group", "labels", "datasource")
+  /// Data source plugin id, e.g. `"prometheus"`.
+  group: String
+  labels: Mapping<String, String>?
+  datasource: DataSourceRef?
+  baseFilters: Listing<AdHocFilter> = new {}
+  filters: Listing<AdHocFilter> = new {}
+  defaultKeys: Listing<MetricFindValue> = new {}
+  allowCustomValue: Boolean = true
+  enableGroupBy: Boolean?
+}
+
+class AdHocFilter {
+  key: String
+  /// e.g. `"="`, `"!="`, `"=~"`, `"!~"`.
+  operator: String
+  value: String
+  values: Listing<String>?
+  keyLabel: String?
+  valueLabels: Listing<String>?
+  forceEdit: Boolean?
+  origin: "dashboard"?
+}
+
+class MetricFindValue {
+  text: String
+  value: (String | Number)?
+  group: String?
+  expandable: Boolean?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------------------------
+
+local gridColumns = 24
+
+local function maxInt(a: Int, b: Int): Int = if (a > b) a else b
+
+/// Rendered as JSON `null` (properties that are `null` in Pkl are left out instead).
+local nullMarker = "<pkl-grafana:null>"
+
+// --- elements --------------------------------------------------------------------------------
+
+/// The element of a layout item, if it is given inline.
+local function inlineElement(item: Any): List<Element> =
+  let (e = if (item is Element | String) item else (item as GridItem | AutoGridItem).element)
+    if (e is Element) List(e) else List()
+
+/// Inline elements of [layout], in the order they are rendered.
+local function inlineElements(layout: Layout): List<Element> =
+  if (layout is GridLayout) layout.items.toList().flatMap((i) -> inlineElement(i))
+  else if (layout is AutoGridLayout) layout.items.toList().flatMap((i) -> inlineElement(i))
+  else if (layout is RowsLayout) layout.rows.toList().flatMap((r) -> inlineElements(r.layout))
+  else if (layout is TabsLayout) layout.tabs.toList().flatMap((t) -> inlineElements(t.layout))
+  else List()
+
+local explicitElements: List<Pair<String, Element>> =
+  spec.elements.toMap().entries.map((e) -> Pair(e.key, e.value))
+
+local layoutElements: List<Element> = inlineElements(spec.layout)
+
+local allElements: List<Element> = explicitElements.map((p) -> p.second) + layoutElements
+
+/// Ids for [allElements], keeping explicit ones and numbering the rest after the largest.
+local elementIds: List<Int> =
+  let (firstFree = allElements.fold(0, (m, e) -> maxInt(m, e.id ?? 0)) + 1)
+    allElements.fold(Pair(List(), firstFree), (acc, e) ->
+      if (e.id != null) Pair(acc.first.add(e.id!!), acc.second)
+      else Pair(acc.first.add(acc.second), acc.second + 1)
+    ).first
+
+local layoutElementIds: List<Int> = elementIds.drop(explicitElements.length)
+
+local layoutElementNames: List<String> =
+  layoutElements.mapIndexed((i, e) -> e.name ?? "panel-\(layoutElementIds[i])")
+
+// --- queries ---------------------------------------------------------------------------------
+
+local letters: List<String> = IntSeq(65, 90).map((c) -> c.toChar()).toList()
+
+/// Candidate refIds: A..Z, then AA..ZZ.
+local refIdCandidates: List<String> = letters + letters.flatMap((a) -> letters.map((b) -> a + b))
+
+local function panelQueries(queries: Listing<PanelQuery | DataQuery>): Listing<PanelQuery> =
+  let (wrapped = queries.toList().map((q) -> if (q is PanelQuery) q else new PanelQuery { query = q }))
+  let (used = wrapped.map((q) -> q.refId).filterNonNull().toSet())
+  let (free = refIdCandidates.filter((it) -> !used.contains(it)))
+  let (assigned = wrapped.fold(Pair(List(), 0), (acc, q) ->
+    if (q.refId != null) Pair(acc.first.add(q), acc.second)
+    else Pair(acc.first.add((q) { refId = free[acc.second] }), acc.second + 1)
+  ))
+    new Listing { ...assigned.first }
+
+local function prepareElement(e: Element, elementId: Int): Element =
+  if (e is Panel)
+    (e) {
+      id = elementId
+      data { queries = panelQueries(e.data.queries) }
+    }
+  else
+    (e) { id = elementId }
+
+local renderedElements: Mapping<String, Element> = new {
+  for (i, p in explicitElements) {
+    [p.first] = prepareElement(p.second, elementIds[i])
+  }
+  for (i, e in layoutElements) {
+    [layoutElementNames[i]] = prepareElement(e, layoutElementIds[i])
+  }
+}
+
+// --- layout ----------------------------------------------------------------------------------
+
+/// Replaces an inline element with a reference to its name, the [index]th of [layoutElementNames].
+/// Returns the reference and the index of the next inline element.
+local function reference(e: Element | String | ElementReference, index: Int): Pair<ElementReference, Int> =
+  if (e is Element) Pair(new ElementReference { name = layoutElementNames[index] }, index + 1)
+  else if (e is String) Pair(new ElementReference { name = e }, index)
+  else Pair(e as ElementReference, index)
+
+local class GridState {
+  index: Int
+  x: Int
+  y: Int
+  /// Height of the tallest item in the current line.
+  lineHeight: Int
+  placed: List<GridItem>
+}
+
+local function placeGridItem(s: GridState, entry: GridItem | Element | String): GridState =
+  let (item = if (entry is Element | String) new GridItem { element = entry } else entry as GridItem)
+  let (ref = reference(item.element, s.index))
+  let (explicit = item.x != null && item.y != null)
+  let (wrap = !explicit && s.x + item.width > gridColumns)
+  let (px = if (explicit) item.x!! else if (wrap) 0 else s.x)
+  let (py = if (explicit) item.y!! else if (wrap) s.y + s.lineHeight else s.y)
+    new GridState {
+      index = ref.second
+      x = px + item.width
+      y = py
+      lineHeight = if (py == s.y) maxInt(s.lineHeight, item.height) else item.height
+      placed = s.placed.add((item) {
+        x = px
+        y = py
+        element = ref.first
+      })
+    }
+
+local function renderLayout(layout: Layout, start: Int): Pair<Layout, Int> =
+  if (layout is GridLayout)
+    let (s = layout.items.toList().fold(
+      new GridState { index = start; x = 0; y = 0; lineHeight = 0; placed = List() },
+      (acc, entry) -> placeGridItem(acc, entry)
+    ))
+      Pair((layout) { items = new Listing { ...s.placed } }, s.index)
+  else if (layout is AutoGridLayout)
+    let (r = layout.items.toList().fold(Pair(List(), start), (acc, entry) ->
+      let (item = if (entry is Element | String) new AutoGridItem { element = entry } else entry as AutoGridItem)
+      let (ref = reference(item.element, acc.second))
+        Pair(acc.first.add((item) { element = ref.first }), ref.second)
+    ))
+      Pair((layout) { items = new Listing { ...r.first } }, r.second)
+  else if (layout is RowsLayout)
+    let (r = layout.rows.toList().fold(Pair(List(), start), (acc, row) ->
+      let (inner = renderLayout(row.layout, acc.second))
+        Pair(acc.first.add((row) { layout = inner.first }), inner.second)
+    ))
+      Pair((layout) { rows = new Listing { ...r.first } }, r.second)
+  else if (layout is TabsLayout)
+    let (r = layout.tabs.toList().fold(Pair(List(), start), (acc, tab) ->
+      let (inner = renderLayout(tab.layout, acc.second))
+        Pair(acc.first.add((tab) { layout = inner.first }), inner.second)
+    ))
+      Pair((layout) { tabs = new Listing { ...r.first } }, r.second)
+  else
+    Pair(layout, start)
+
+local renderedLayout: Layout = renderLayout(spec.layout, 0).first
+
+// --- output ----------------------------------------------------------------------------------
+
+output {
+  value = (module) {
+    spec {
+      elements = renderedElements
+      layout = renderedLayout
+    }
+  }
+  renderer = new JsonRenderer {
+    omitNullProperties = true
+    converters {
+      [Kind] = (o: Kind) ->
+        let (props = o.toMap())
+          Map("kind", o.kind)
+          + props.filter((k, _) -> o.envelope.contains(k))
+          + Map("spec", props.filter((k, _) -> !o.envelope.contains(k)) + o.extraSpec.toMap())
+      [FieldColor] = (c: FieldColor) -> if (c.mode == null) null else c
+      [Thresholds] = (t: Thresholds) ->
+        let (given = t.steps.toList())
+          if (given.isEmpty) null
+          else
+            Map(
+              "mode", t.mode,
+              "steps",
+                (if (given.first.value == null) List() else List(new ThresholdStep { color = t.baseColor }))
+                  + given
+            )
+      [ThresholdStep] = (s: ThresholdStep) ->
+        Map("value", s.value ?? nullMarker, "valueExpr", s.valueExpr, "color", s.color)
+      [RangeMapOptions] = (o: RangeMapOptions) ->
+        Map("from", o.from ?? nullMarker, "to", o.to ?? nullMarker, "result", o.result)
+      [ReduceOptions] = (r: ReduceOptions) ->
+        if (r.calcs.isEmpty) (r) { calcs { "lastNotNull" } } else r
+      [Prompt] = (p: Prompt) ->
+        Map(
+          "text", p.text,
+          "title", p.title,
+          "sources",
+            if (p.sources.isEmpty) null
+            else p.sources.toList().map((n) -> Map("element", new ElementReference { name = n }))
+        )
+    }
+  }
+  text = super.text.replaceAll("\"\(nullMarker)\"", "null")
+}
